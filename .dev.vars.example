@@ -1,0 +1,6 @@
+GITHUB_OAUTH_CLIENT_ID=your_oauth_app_client_id
+GITHUB_OAUTH_CLIENT_SECRET=your_oauth_app_client_secret
+SESSION_SECRET=replace_with_32_byte_random_hex
+ENCRYPTION_KEY=replace_with_32_byte_random_hex
+ALLOWED_GITHUB_USERS=jiozhaoyue
+DEV_BYPASS_AUTH=false

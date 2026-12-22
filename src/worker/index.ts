@@ -1,0 +1,778 @@
+import { Hono } from "hono";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import type {
+  AppConfig,
+  AuditLog,
+  AutomationJob,
+  GlobalSettings,
+  IssuedTokenRecord,
+  RepoItem,
+  TokenTemplate,
+  UserInfo,
+} from "../shared/types";
+import { decryptSecret, encryptSecret, signGitHubAppJwt, signSession, verifySession } from "./crypto";
+
+interface Env {
+  ASSETS: Fetcher;
+  GH_TOKEN_KV: KVNamespace;
+  GITHUB_OAUTH_CLIENT_ID?: string;
+  GITHUB_OAUTH_CLIENT_SECRET?: string;
+  SESSION_SECRET?: string;
+  ENCRYPTION_KEY?: string;
+  ALLOWED_GITHUB_USERS?: string;
+  GITHUB_API_VERSION?: string;
+  DEV_BYPASS_AUTH?: string;
+}
+
+interface SessionData {
+  user: UserInfo;
+  gh_token_enc?: string;
+  exp: number;
+}
+
+interface StoreData {
+  apps: AppConfig[];
+  templates: TokenTemplate[];
+  automations: AutomationJob[];
+  tokens: IssuedTokenRecord[];
+  logs: AuditLog[];
+  settings: GlobalSettings;
+  seq: Record<string, number>;
+}
+
+const DEFAULT_SETTINGS: GlobalSettings = {
+  api_version: "2026-03-10",
+  jwt_duration_min: 5,
+  webhook_enabled: false,
+  webhook_url: "",
+  webhook_headers: {},
+};
+
+const STORE_KEY = "studio:state:v1";
+
+function nowIso(): string {
+  return new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
+}
+
+function getSecret(env: Env, key: "SESSION_SECRET" | "ENCRYPTION_KEY"): string {
+  const val = env[key];
+  if (val && val.length >= 16) return val;
+  if (env.DEV_BYPASS_AUTH === "true") return "dev-local-insecure-secret-key-000000";
+  throw new Error(`缺少必需密钥环境变量: ${key}`);
+}
+
+async function loadStore(env: Env): Promise<StoreData> {
+  const raw = await env.GH_TOKEN_KV.get(STORE_KEY, "json");
+  const d = (raw as Partial<StoreData>) || {};
+  return {
+    apps: d.apps || [],
+    templates: d.templates || [],
+    automations: d.automations || [],
+    tokens: d.tokens || [],
+    logs: d.logs || [],
+    settings: { ...DEFAULT_SETTINGS, ...(d.settings || {}) },
+    seq: d.seq || {},
+  };
+}
+
+async function saveStore(env: Env, store: StoreData): Promise<void> {
+  store.logs = store.logs.slice(0, 200);
+  store.tokens = store.tokens.slice(0, 120);
+  await env.GH_TOKEN_KV.put(STORE_KEY, JSON.stringify(store));
+}
+
+function pushLog(store: StoreData, event: string, target: string, detail: string) {
+  store.logs.unshift({ ts: nowIso(), event, target, detail });
+}
+
+function apiBase(hostname: string): string {
+  const h = (hostname || "api.github.com").trim();
+  if (h === "api.github.com") return "https://api.github.com";
+  return h.startsWith("http") ? h.replace(/\/+$/, "") : `https://${h}/api/v3`;
+}
+
+async function ghFetch(url: string, init: RequestInit, apiVersion: string) {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "gh-token-studio-worker",
+      "X-GitHub-Api-Version": apiVersion || "2026-03-10",
+      ...(init.headers || {}),
+    },
+  });
+  return res;
+}
+
+async function fetchUserRepos(oauthToken: string, apiVersion: string): Promise<RepoItem[]> {
+  const res = await ghFetch(
+    "https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member",
+    { headers: { Authorization: `Bearer ${oauthToken}` } },
+    apiVersion
+  );
+  if (!res.ok) throw new Error(`拉取仓库失败: HTTP ${res.status}`);
+  const data = (await res.json()) as Array<Record<string, unknown>>;
+  return data.map((r) => ({
+    name: String(r.name || ""),
+    full_name: String(r.full_name || r.name || ""),
+    private: Boolean(r.private),
+    archived: Boolean(r.archived),
+    fork: Boolean(r.fork),
+  }));
+}
+
+function filterReposByRegex(
+  repos: RepoItem[],
+  opts: { include_regex?: string; exclude_regex?: string; visibility?: string; exclude_archived?: boolean; exclude_forks?: boolean }
+): string[] {
+  const inc = opts.include_regex ? new RegExp(opts.include_regex) : null;
+  const exc = opts.exclude_regex ? new RegExp(opts.exclude_regex) : null;
+  const out: string[] = [];
+  for (const r of repos) {
+    if (opts.exclude_archived && r.archived) continue;
+    if (opts.exclude_forks && r.fork) continue;
+    if (opts.visibility === "private" && !r.private) continue;
+    if (opts.visibility === "public" && r.private) continue;
+    if (inc && !inc.test(r.name) && !inc.test(r.full_name)) continue;
+    if (exc && (exc.test(r.name) || exc.test(r.full_name))) continue;
+    out.push(r.name);
+  }
+  return Array.from(new Set(out)).sort();
+}
+
+function computeTtlSec(tpl: TokenTemplate): number {
+  const v = Math.max(1, Number(tpl.ttl_value || 30));
+  if (tpl.ttl_unit === "seconds") return v;
+  if (tpl.ttl_unit === "hours") return v * 3600;
+  return v * 60;
+}
+
+function computeNextRunIso(job: AutomationJob, from: Date): string {
+  if (job.trigger_type === "interval") {
+    const v = Math.max(1, Number(job.interval_value || 60));
+    const ms = job.interval_unit === "days" ? v * 86400000 : job.interval_unit === "hours" ? v * 3600000 : v * 60000;
+    return new Date(from.getTime() + ms).toISOString();
+  }
+  const [hh, mm] = (job.time_of_day || "09:00").split(":").map((x) => Number(x) || 0);
+  const cand = new Date(from.getTime());
+  cand.setUTCHours(hh, mm, 0, 0);
+  if (job.trigger_type === "daily") {
+    if (cand <= from) cand.setUTCDate(cand.getUTCDate() + 1);
+    return cand.toISOString();
+  }
+  const targetWd = (Number(job.weekday || 0) + 1) % 7; // 0=Mon -> JS 1
+  const diff = (targetWd - cand.getUTCDay() + 7) % 7;
+  cand.setUTCDate(cand.getUTCDate() + diff);
+  if (cand <= from) cand.setUTCDate(cand.getUTCDate() + 7);
+  return cand.toISOString();
+}
+
+async function revokeTokenUpstream(token: string, hostname: string, apiVersion: string): Promise<void> {
+  const res = await ghFetch(
+    `${apiBase(hostname)}/installation/token`,
+    { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
+    apiVersion
+  );
+  if (!res.ok && res.status !== 401) {
+    throw new Error(`吊销失败 HTTP ${res.status}: ${await res.text()}`);
+  }
+}
+
+async function notifyWebhook(settings: GlobalSettings, payload: Record<string, unknown>) {
+  if (!settings.webhook_enabled || !settings.webhook_url) return;
+  try {
+    await fetch(settings.webhook_url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(settings.webhook_headers || {}) },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // ignore webhook transient error
+  }
+}
+
+async function issueFromTemplate(
+  env: Env,
+  store: StoreData,
+  tplId: string,
+  trigger: string,
+  oauthToken?: string
+): Promise<IssuedTokenRecord> {
+  const tpl = store.templates.find((t) => t.id === tplId);
+  if (!tpl) throw new Error(`模板不存在: ${tplId}`);
+  const app = store.apps.find((a) => a.id === tpl.app_id);
+  if (!app || !app.pem_encrypted) throw new Error("模板未绑定包含私钥的 GitHub App");
+
+  const encKey = getSecret(env, "ENCRYPTION_KEY");
+  const pem = await decryptSecret(app.pem_encrypted, encKey);
+  const apiVer = store.settings.api_version || env.GITHUB_API_VERSION || "2026-03-10";
+
+  // 批次命名与正则校验
+  store.seq[tpl.id] = (store.seq[tpl.id] || 0) + 1;
+  const now = new Date();
+  const dateStr = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const timeStr = now.toISOString().slice(11, 19).replace(/:/g, "");
+  const batchName = (tpl.naming_pattern || "{template}-{date}-{seq}")
+    .replaceAll("{template}", tpl.name)
+    .replaceAll("{date}", dateStr)
+    .replaceAll("{time}", timeStr)
+    .replaceAll("{seq}", String(store.seq[tpl.id]));
+
+  if (tpl.name_regex && !new RegExp(tpl.name_regex).test(batchName)) {
+    throw new Error(`批次名 '${batchName}' 不符合正则 ${tpl.name_regex}`);
+  }
+
+  // 解析目标仓库
+  let repos: string[] = [];
+  if (tpl.repo_mode === "manual") {
+    repos = (tpl.repositories || []).map((r) => r.trim().split("/").pop() || "").filter(Boolean);
+  } else if (tpl.repo_mode === "regex") {
+    if (!oauthToken) {
+      repos = (tpl.repositories || []).map((r) => r.trim().split("/").pop() || "").filter(Boolean);
+    } else {
+      const all = await fetchUserRepos(oauthToken, apiVer);
+      repos = filterReposByRegex(all, {
+        include_regex: tpl.repo_include_regex,
+        exclude_regex: tpl.repo_exclude_regex,
+        visibility: tpl.repo_visibility,
+        exclude_archived: tpl.exclude_archived,
+        exclude_forks: tpl.exclude_forks,
+      });
+    }
+    if (!repos.length) throw new Error("正则未匹配到任何仓库");
+  }
+
+  // 吊销同模板旧 Token
+  if (tpl.revoke_previous) {
+    for (const prev of store.tokens.filter((x) => x.template_id === tpl.id && !x.revoked)) {
+      try {
+        await revokeTokenUpstream(prev.token, prev.hostname, apiVer);
+        prev.revoked = true;
+        pushLog(store, "auto_revoke_prev", prev.batch_name, "新签发前自动吊销上一枚有效 Token");
+      } catch (e) {
+        pushLog(store, "revoke_error", prev.batch_name, String(e));
+      }
+    }
+  }
+
+  const appJwt = await signGitHubAppJwt(app.client_id, pem, store.settings.jwt_duration_min || 5);
+  const body: Record<string, unknown> = {};
+  if (repos.length) body.repositories = repos;
+  const cleanPerms: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tpl.permissions || {})) {
+    if (v === "read" || v === "write" || v === "admin") cleanPerms[k] = v;
+  }
+  if (Object.keys(cleanPerms).length) body.permissions = cleanPerms;
+
+  const res = await ghFetch(
+    `${apiBase(app.hostname)}/app/installations/${app.installation_id}/access_tokens`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${appJwt}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    apiVer
+  );
+  if (!res.ok) throw new Error(`GitHub 签发失败 HTTP ${res.status}: ${await res.text()}`);
+  const data = (await res.json()) as {
+    token: string;
+    expires_at: string;
+    permissions?: Record<string, string>;
+    repositories?: Array<{ name: string }>;
+  };
+
+  let autoRevokeAt: string | null = null;
+  let rotateUntilTs: number | null = null;
+  let nextRotateTs: number | null = null;
+  if (tpl.expiry_mode === "auto_revoke") {
+    autoRevokeAt = new Date(Date.now() + computeTtlSec(tpl) * 1000).toISOString();
+  } else if (tpl.expiry_mode === "auto_rotate") {
+    const totalSec = computeTtlSec(tpl);
+    const rotMin = Math.max(1, Math.min(55, Number(tpl.rotate_interval_min || 45)));
+    rotateUntilTs = Date.now() + totalSec * 1000;
+    nextRotateTs = Date.now() + rotMin * 60000;
+    autoRevokeAt = new Date(Date.now() + Math.min(totalSec, rotMin * 60 + 60) * 1000).toISOString();
+  }
+
+  const rec: IssuedTokenRecord = {
+    id: crypto.randomUUID().slice(0, 12),
+    template_id: tpl.id,
+    template_name: tpl.name,
+    batch_name: batchName,
+    hostname: app.hostname || "api.github.com",
+    token: data.token,
+    issued_at: nowIso(),
+    expires_at: data.expires_at,
+    auto_revoke_at: autoRevokeAt,
+    rotate_until_ts: rotateUntilTs,
+    next_rotate_ts: nextRotateTs,
+    permissions: data.permissions || cleanPerms,
+    repositories: (data.repositories || []).map((r) => r.name).length ? (data.repositories || []).map((r) => r.name) : repos,
+    revoked: false,
+    trigger,
+  };
+  store.tokens.unshift(rec);
+  pushLog(store, "issue", batchName, `触发=${trigger}, 仓库=${rec.repositories.length || "全部"}`);
+  await notifyWebhook(store.settings, { event: "token_issued", batch_name: batchName, template: tpl.name, expires_at: rec.expires_at });
+  return rec;
+}
+
+const app = new Hono<{ Bindings: Env; Variables: { session: SessionData | null } }>();
+
+// 会话解析中间件
+app.use("*", async (c, next) => {
+  if (c.env.DEV_BYPASS_AUTH === "true") {
+    c.set("session", {
+      user: { login: (c.env.ALLOWED_GITHUB_USERS || "jiozhaoyue").split(",")[0].trim(), avatar_url: "", name: "Local Dev" },
+      exp: Date.now() + 86400000,
+    });
+    return next();
+  }
+  const cookie = getCookie(c, "gh_studio_session");
+  if (cookie && c.env.SESSION_SECRET) {
+    const sess = await verifySession<SessionData>(cookie, c.env.SESSION_SECRET);
+    c.set("session", sess);
+  } else {
+    c.set("session", null);
+  }
+  return next();
+});
+
+// GitHub OAuth 登录
+app.get("/auth/login", (c) => {
+  if (!c.env.GITHUB_OAUTH_CLIENT_ID) return c.text("未配置 GITHUB_OAUTH_CLIENT_ID", 500);
+  const state = crypto.randomUUID();
+  const origin = new URL(c.req.url).origin;
+  setCookie(c, "gh_oauth_state", state, { httpOnly: true, secure: origin.startsWith("https"), sameSite: "Lax", path: "/", maxAge: 600 });
+  const redirect = new URL("https://github.com/login/oauth/authorize");
+  redirect.searchParams.set("client_id", c.env.GITHUB_OAUTH_CLIENT_ID);
+  redirect.searchParams.set("redirect_uri", `${origin}/auth/callback`);
+  redirect.searchParams.set("scope", "read:user repo");
+  redirect.searchParams.set("state", state);
+  return c.redirect(redirect.toString());
+});
+
+app.get("/auth/callback", async (c) => {
+  const code = c.req.query("code");
+  const state = c.req.query("state");
+  const savedState = getCookie(c, "gh_oauth_state");
+  deleteCookie(c, "gh_oauth_state", { path: "/" });
+  if (!code || !state || state !== savedState) return c.text("OAuth state 校验失败", 400);
+
+  const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_id: c.env.GITHUB_OAUTH_CLIENT_ID,
+      client_secret: c.env.GITHUB_OAUTH_CLIENT_SECRET,
+      code,
+    }),
+  });
+  const tokenJson = (await tokenRes.json()) as { access_token?: string; error_description?: string };
+  if (!tokenJson.access_token) return c.text(`OAuth 换取令牌失败: ${tokenJson.error_description || "unknown"}`, 400);
+
+  const userRes = await ghFetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${tokenJson.access_token}` } }, "2026-03-10");
+  if (!userRes.ok) return c.text("获取 GitHub 用户信息失败", 401);
+  const u = (await userRes.json()) as UserInfo;
+
+  const allowed = (c.env.ALLOWED_GITHUB_USERS || "")
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowed.length && !allowed.includes(u.login.toLowerCase())) {
+    return c.text(`403 Forbidden: 账号 ${u.login} 不在允许白名单内`, 403);
+  }
+
+  const encKey = getSecret(c.env, "ENCRYPTION_KEY");
+  const sessSecret = getSecret(c.env, "SESSION_SECRET");
+  const sessionToken = await signSession(
+    {
+      user: { login: u.login, avatar_url: u.avatar_url, name: u.name || u.login },
+      gh_token_enc: await encryptSecret(tokenJson.access_token, encKey),
+      exp: Date.now() + 7 * 86400000,
+    },
+    sessSecret
+  );
+  const origin = new URL(c.req.url).origin;
+  setCookie(c, "gh_studio_session", sessionToken, {
+    httpOnly: true,
+    secure: origin.startsWith("https"),
+    sameSite: "Lax",
+    path: "/",
+    maxAge: 7 * 86400,
+  });
+  return c.redirect("/");
+});
+
+app.post("/auth/logout", (c) => {
+  deleteCookie(c, "gh_studio_session", { path: "/" });
+  return c.json({ ok: true });
+});
+
+app.get("/api/me", (c) => {
+  const sess = c.get("session");
+  if (!sess) return c.json({ authenticated: false }, 401);
+  return c.json({ authenticated: true, user: sess.user });
+});
+
+// 所有 /api/* 鉴权保护
+app.use("/api/*", async (c, next) => {
+  if (c.req.path === "/api/me") return next();
+  if (!c.get("session")) return c.json({ error: "未登录，请先通过 GitHub 登录" }, 401);
+  return next();
+});
+
+async function getOAuthToken(c: { env: Env; get: (k: "session") => SessionData | null }): Promise<string | undefined> {
+  const sess = c.get("session");
+  if (!sess?.gh_token_enc) return undefined;
+  return decryptSecret(sess.gh_token_enc, getSecret(c.env, "ENCRYPTION_KEY"));
+}
+
+app.get("/api/state", async (c) => {
+  const store = await loadStore(c.env);
+  return c.json({
+    user: c.get("session")?.user,
+    apps: store.apps.map(({ pem_encrypted: _p, ...rest }) => rest),
+    templates: store.templates,
+    automations: store.automations,
+    issued_tokens: store.tokens,
+    logs: store.logs,
+    settings: store.settings,
+  });
+});
+
+app.get("/api/repos", async (c) => {
+  const tok = await getOAuthToken(c);
+  if (!tok) return c.json([]);
+  const store = await loadStore(c.env);
+  return c.json(await fetchUserRepos(tok, store.settings.api_version));
+});
+
+app.post("/api/repos/preview", async (c) => {
+  const body = (await c.req.json()) as Record<string, any>;
+  const tok = await getOAuthToken(c);
+  if (!tok) return c.json({ matches: [] });
+  const store = await loadStore(c.env);
+  const repos = await fetchUserRepos(tok, store.settings.api_version);
+  return c.json({ matches: filterReposByRegex(repos, body) });
+});
+
+// Apps CRUD
+app.post("/api/apps", async (c) => {
+  const body = (await c.req.json()) as Record<string, any>;
+  const store = await loadStore(c.env);
+  const encKey = getSecret(c.env, "ENCRYPTION_KEY");
+  const item: AppConfig = {
+    id: crypto.randomUUID().slice(0, 12),
+    name: String(body.name || "").trim(),
+    client_id: String(body.client_id || "").trim(),
+    installation_id: String(body.installation_id || "").trim(),
+    hostname: String(body.hostname || "api.github.com").trim(),
+    has_pem: Boolean(body.pem_content),
+    pem_encrypted: body.pem_content ? await encryptSecret(String(body.pem_content), encKey) : undefined,
+  };
+  if (!item.name || !item.client_id) return c.json({ error: "名称与 App/Client ID 必填" }, 400);
+  store.apps.push(item);
+  pushLog(store, "app_create", item.name, `ID=${item.client_id}`);
+  await saveStore(c.env, store);
+  const { pem_encrypted: _p, ...pub } = item;
+  return c.json(pub);
+});
+
+app.put("/api/apps/:id", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json()) as Record<string, any>;
+  const store = await loadStore(c.env);
+  const item = store.apps.find((a) => a.id === id);
+  if (!item) return c.json({ error: "App 不存在" }, 404);
+  if (body.name !== undefined) item.name = String(body.name).trim();
+  if (body.client_id !== undefined) item.client_id = String(body.client_id).trim();
+  if (body.installation_id !== undefined) item.installation_id = String(body.installation_id).trim();
+  if (body.hostname !== undefined) item.hostname = String(body.hostname).trim() || "api.github.com";
+  if (body.pem_content) {
+    item.pem_encrypted = await encryptSecret(String(body.pem_content), getSecret(c.env, "ENCRYPTION_KEY"));
+    item.has_pem = true;
+  }
+  await saveStore(c.env, store);
+  const { pem_encrypted: _p, ...pub } = item;
+  return c.json(pub);
+});
+
+app.delete("/api/apps/:id", async (c) => {
+  const id = c.req.param("id");
+  const store = await loadStore(c.env);
+  store.apps = store.apps.filter((a) => a.id !== id);
+  await saveStore(c.env, store);
+  return c.json({ ok: true });
+});
+
+app.post("/api/installations/detect", async (c) => {
+  const body = (await c.req.json()) as Record<string, any>;
+  const store = await loadStore(c.env);
+  let pem = String(body.pem_content || "");
+  if (!pem && body.app_id) {
+    const existing = store.apps.find((a) => a.id === body.app_id);
+    if (existing?.pem_encrypted) pem = await decryptSecret(existing.pem_encrypted, getSecret(c.env, "ENCRYPTION_KEY"));
+  }
+  if (!pem) return c.json({ error: "请先提供或上传 .pem 私钥" }, 400);
+  const jwt = await signGitHubAppJwt(String(body.client_id || ""), pem, store.settings.jwt_duration_min || 5);
+  const res = await ghFetch(
+    `${apiBase(String(body.hostname || "api.github.com"))}/app/installations`,
+    { headers: { Authorization: `Bearer ${jwt}` } },
+    store.settings.api_version
+  );
+  if (!res.ok) return c.json({ error: `HTTP ${res.status}: ${await res.text()}` }, 400);
+  const list = (await res.json()) as Array<{ id: number; account?: { login?: string }; repository_selection?: string }>;
+  return c.json(list.map((i) => ({ id: String(i.id), account: i.account?.login || "", repository_selection: i.repository_selection || "" })));
+});
+
+// Templates CRUD + 批量多选操作
+app.post("/api/templates", async (c) => {
+  const body = (await c.req.json()) as Record<string, any>;
+  if (!body.name?.trim()) return c.json({ error: "模板名称必填" }, 400);
+  if (body.repo_include_regex) new RegExp(body.repo_include_regex);
+  if (body.repo_exclude_regex) new RegExp(body.repo_exclude_regex);
+  if (body.name_regex) new RegExp(body.name_regex);
+  const store = await loadStore(c.env);
+  const item: TokenTemplate = {
+    id: crypto.randomUUID().slice(0, 12),
+    name: String(body.name).trim(),
+    app_id: String(body.app_id || ""),
+    description: String(body.description || ""),
+    naming_pattern: String(body.naming_pattern || "{template}-{date}-{seq}"),
+    name_regex: String(body.name_regex || ""),
+    expiry_mode: body.expiry_mode || "natural",
+    ttl_value: Math.max(1, Number(body.ttl_value || 30)),
+    ttl_unit: body.ttl_unit || "minutes",
+    rotate_interval_min: Math.max(1, Math.min(55, Number(body.rotate_interval_min || 45))),
+    revoke_previous: body.revoke_previous !== false,
+    repo_mode: body.repo_mode || "all",
+    repo_visibility: body.repo_visibility || "all",
+    repo_include_regex: String(body.repo_include_regex || ""),
+    repo_exclude_regex: String(body.repo_exclude_regex || ""),
+    exclude_archived: body.exclude_archived !== false,
+    exclude_forks: Boolean(body.exclude_forks),
+    repositories: Array.isArray(body.repositories) ? body.repositories : [],
+    permissions: body.permissions || {},
+  };
+  store.templates.push(item);
+  pushLog(store, "template_create", item.name, `模式=${item.expiry_mode}`);
+  await saveStore(c.env, store);
+  return c.json(item);
+});
+
+app.put("/api/templates/:id", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json()) as Record<string, any>;
+  if (body.repo_include_regex) new RegExp(body.repo_include_regex);
+  if (body.repo_exclude_regex) new RegExp(body.repo_exclude_regex);
+  if (body.name_regex) new RegExp(body.name_regex);
+  const store = await loadStore(c.env);
+  const idx = store.templates.findIndex((t) => t.id === id);
+  if (idx < 0) return c.json({ error: "模板不存在" }, 404);
+  store.templates[idx] = { ...store.templates[idx], ...body, id };
+  pushLog(store, "template_update", store.templates[idx].name, `模式=${store.templates[idx].expiry_mode}`);
+  await saveStore(c.env, store);
+  return c.json(store.templates[idx]);
+});
+
+app.delete("/api/templates/:id", async (c) => {
+  const id = c.req.param("id");
+  const store = await loadStore(c.env);
+  store.templates = store.templates.filter((t) => t.id !== id);
+  await saveStore(c.env, store);
+  return c.json({ ok: true });
+});
+
+app.post("/api/templates/batch-delete", async (c) => {
+  const { ids } = (await c.req.json()) as { ids: string[] };
+  const set = new Set(ids || []);
+  const store = await loadStore(c.env);
+  const before = store.templates.length;
+  store.templates = store.templates.filter((t) => !set.has(t.id));
+  pushLog(store, "template_batch_delete", `${before - store.templates.length} 项`, "批量删除模板");
+  await saveStore(c.env, store);
+  return c.json({ deleted: before - store.templates.length });
+});
+
+app.post("/api/templates/batch-generate", async (c) => {
+  const { ids } = (await c.req.json()) as { ids: string[] };
+  const store = await loadStore(c.env);
+  const oauthTok = await getOAuthToken(c);
+  const results: IssuedTokenRecord[] = [];
+  const errors: Array<{ id: string; error: string }> = [];
+  for (const id of ids || []) {
+    try {
+      results.push(await issueFromTemplate(c.env, store, id, "batch-manual", oauthTok));
+    } catch (e) {
+      errors.push({ id, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  await saveStore(c.env, store);
+  return c.json({ results, errors });
+});
+
+app.post("/api/templates/:id/generate", async (c) => {
+  const store = await loadStore(c.env);
+  const rec = await issueFromTemplate(c.env, store, c.req.param("id"), "manual", await getOAuthToken(c));
+  await saveStore(c.env, store);
+  return c.json(rec);
+});
+
+// Tokens 吊销与批量吊销
+app.post("/api/tokens/revoke", async (c) => {
+  const { token, hostname } = (await c.req.json()) as { token?: string; hostname?: string };
+  const store = await loadStore(c.env);
+  await revokeTokenUpstream(String(token), String(hostname || "api.github.com"), store.settings.api_version);
+  for (const t of store.tokens) if (t.token === token) t.revoked = true;
+  pushLog(store, "manual_revoke", String(token).slice(0, 12) + "...", "手动吊销");
+  await saveStore(c.env, store);
+  return c.json({ ok: true });
+});
+
+app.post("/api/tokens/batch-revoke", async (c) => {
+  const { ids } = (await c.req.json()) as { ids: string[] };
+  const set = new Set(ids || []);
+  const store = await loadStore(c.env);
+  let revoked = 0;
+  for (const t of store.tokens) {
+    if (!t.revoked && set.has(t.id)) {
+      try {
+        await revokeTokenUpstream(t.token, t.hostname, store.settings.api_version);
+        t.revoked = true;
+        revoked++;
+      } catch {
+        // continue
+      }
+    }
+  }
+  pushLog(store, "batch_revoke", `${revoked} 枚`, "批量吊销 Token");
+  await saveStore(c.env, store);
+  return c.json({ revoked });
+});
+
+// Automations CRUD
+app.post("/api/automations", async (c) => {
+  const body = (await c.req.json()) as Record<string, any>;
+  if (!body.name?.trim() || !body.template_id) return c.json({ error: "任务名与模板必填" }, 400);
+  const store = await loadStore(c.env);
+  const item: AutomationJob = {
+    id: crypto.randomUUID().slice(0, 12),
+    name: String(body.name).trim(),
+    template_id: String(body.template_id),
+    trigger_type: body.trigger_type || "interval",
+    interval_value: Math.max(1, Number(body.interval_value || 60)),
+    interval_unit: body.interval_unit || "minutes",
+    time_of_day: String(body.time_of_day || "09:00"),
+    weekday: Number(body.weekday || 0),
+    enabled: body.enabled !== false,
+    notify: body.notify !== false,
+    last_run_at: "",
+    next_run_at: "",
+  };
+  item.next_run_at = computeNextRunIso(item, new Date());
+  store.automations.push(item);
+  pushLog(store, "automation_create", item.name, `下次=${item.next_run_at}`);
+  await saveStore(c.env, store);
+  return c.json(item);
+});
+
+app.put("/api/automations/:id", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json()) as Record<string, any>;
+  const store = await loadStore(c.env);
+  const idx = store.automations.findIndex((a) => a.id === id);
+  if (idx < 0) return c.json({ error: "任务不存在" }, 404);
+  store.automations[idx] = { ...store.automations[idx], ...body, id };
+  store.automations[idx].next_run_at = computeNextRunIso(store.automations[idx], new Date());
+  await saveStore(c.env, store);
+  return c.json(store.automations[idx]);
+});
+
+app.delete("/api/automations/:id", async (c) => {
+  const id = c.req.param("id");
+  const store = await loadStore(c.env);
+  store.automations = store.automations.filter((a) => a.id !== id);
+  await saveStore(c.env, store);
+  return c.json({ ok: true });
+});
+
+app.post("/api/automations/:id/run", async (c) => {
+  const store = await loadStore(c.env);
+  const job = store.automations.find((a) => a.id === c.req.param("id"));
+  if (!job) return c.json({ error: "任务不存在" }, 404);
+  const rec = await issueFromTemplate(c.env, store, job.template_id, `manual-job:${job.name}`, await getOAuthToken(c));
+  job.last_run_at = nowIso();
+  await saveStore(c.env, store);
+  return c.json(rec);
+});
+
+// Settings
+app.put("/api/settings", async (c) => {
+  const body = (await c.req.json()) as Record<string, any>;
+  const store = await loadStore(c.env);
+  store.settings = {
+    api_version: String(body.api_version || "2026-03-10").trim(),
+    jwt_duration_min: Math.max(1, Math.min(10, Number(body.jwt_duration_min || 5))),
+    webhook_enabled: Boolean(body.webhook_enabled),
+    webhook_url: String(body.webhook_url || "").trim(),
+    webhook_headers: body.webhook_headers || {},
+  };
+  await saveStore(c.env, store);
+  return c.json(store.settings);
+});
+
+// 静态前端资源托管
+app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+
+export default {
+  fetch: app.fetch,
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext) {
+    const store = await loadStore(env);
+    const now = new Date();
+    const nowTs = now.getTime();
+    let dirty = false;
+
+    for (const tok of store.tokens.filter((x) => !x.revoked)) {
+      if (tok.next_rotate_ts && tok.rotate_until_ts && nowTs >= tok.next_rotate_ts && nowTs < tok.rotate_until_ts) {
+        tok.next_rotate_ts = null;
+        try {
+          const next = await issueFromTemplate(env, store, tok.template_id, "cron-rotate");
+          next.rotate_until_ts = tok.rotate_until_ts;
+          dirty = true;
+        } catch (e) {
+          pushLog(store, "cron_rotate_error", tok.batch_name, String(e));
+          dirty = true;
+        }
+      }
+      if (tok.auto_revoke_at && !tok.revoked && nowTs >= new Date(tok.auto_revoke_at).getTime()) {
+        try {
+          await revokeTokenUpstream(tok.token, tok.hostname, store.settings.api_version);
+          tok.revoked = true;
+          pushLog(store, "cron_auto_revoke", tok.batch_name, "到点自动吊销");
+          await notifyWebhook(store.settings, { event: "token_revoked", batch_name: tok.batch_name });
+        } catch (e) {
+          pushLog(store, "cron_revoke_error", tok.batch_name, String(e));
+        }
+        tok.auto_revoke_at = null;
+        dirty = true;
+      }
+    }
+
+    for (const job of store.automations) {
+      if (!job.enabled) continue;
+      if (!job.next_run_at || nowTs >= new Date(job.next_run_at).getTime()) {
+        job.last_run_at = nowIso();
+        job.next_run_at = computeNextRunIso(job, now);
+        dirty = true;
+        try {
+          await issueFromTemplate(env, store, job.template_id, `cron:${job.name}`);
+        } catch (e) {
+          pushLog(store, "cron_job_error", job.name, String(e));
+        }
+      }
+    }
+
+    if (dirty) await saveStore(env, store);
+  },
+};

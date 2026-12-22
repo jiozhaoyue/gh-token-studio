@@ -1,0 +1,13 @@
+[Unit]
+Description=GitHub App Token Studio (Local CLI-Wrapper Web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 %h/gh-token-studio/local-cli/gh-token-studio serve --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import http.server
+import ipaddress
+import json
+import os
+import re
+import smtplib
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from email.message import EmailMessage
+from pathlib import Path
+
+import requests
+
+CONFIG_DIR = Path.home() / ".config" / "gh-app"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+UI_FILE = Path(__file__).resolve().parent / "gh-token-studio-ui.html"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+
+LOCK = threading.RLock()
+ISSUED_TOKENS = []
+LOGS = []
+SEQ_COUNTER = {}
+
+DEFAULT_SETTINGS = {
+    "lan_only": True,
+    "api_version": "2026-03-10",
+    "jwt_duration_min": 5,
+    "desktop_notify": True,
+    "clipboard_auto": False,
+    "webhook_enabled": False,
+    "webhook_url": "",
+    "webhook_headers": {},
+    "smtp_enabled": False,
+    "smtp_host": "127.0.0.1",
+    "smtp_port": 1025,
+    "smtp_from": "gh-token@localhost",
+    "smtp_to": "",
+}
+
+
+def now_local():
+    return datetime.datetime.now().astimezone()
+
+
+def iso_now():
+    return now_local().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def add_log(event: str, target: str, detail: str):
+    with LOCK:
+        LOGS.insert(0, {"ts": iso_now(), "event": event, "target": target, "detail": detail})
+        del LOGS[200:]
+
+
+def ensure_config_dir():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CONFIG_DIR, 0o700)
+
+
+def load_config():
+    with LOCK:
+        ensure_config_dir()
+        if not CONFIG_FILE.exists():
+            data = {"apps": [], "templates": [], "automations": [], "settings": dict(DEFAULT_SETTINGS)}
+            save_config(data)
+            return data
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data.setdefault("apps", [])
+        data.setdefault("templates", [])
+        data.setdefault("automations", [])
+        settings = dict(DEFAULT_SETTINGS)
+        settings.update(data.get("settings") or {})
+        data["settings"] = settings
+        return data
+
+
+def save_config(data):
+    with LOCK:
+        ensure_config_dir()
+        tmp = CONFIG_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_FILE)
+
+
+def list_pem_files():
+    ensure_config_dir()
+    return [str(p) for p in sorted(CONFIG_DIR.glob("*.pem")) if p.is_file()]
+
+
+def is_lan_or_local_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        infos = socket.getaddrinfo(h, None)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not (ip.is_loopback or ip.is_private or ip.is_link_local):
+            return False
+    return True
+
+
+def assert_network_policy(host: str, lan_only: bool, kind: str):
+    if lan_only and not is_lan_or_local_host(host):
+        raise ValueError(f"已启用仅本地/局域网策略，已拦截非局域网 {kind} 目标: {host}")
+
+
+def run_cmd(args, stdin_text=None, timeout=25):
+    proc = subprocess.run(
+        args,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"CLI 执行失败 ({' '.join(args[:3])}): {err}")
+    return proc.stdout
+
+
+def cli_list_installations(client_id: str, pem_path: str, hostname: str = "api.github.com"):
+    p = str(Path(pem_path).expanduser())
+    if not Path(p).is_file():
+        raise FileNotFoundError(f"私钥文件不存在: {p}")
+    args = ["gh", "token", "installations", "--app-id", str(client_id).strip(), "--key", p]
+    if hostname and hostname != "api.github.com":
+        args += ["--hostname", hostname]
+    out = run_cmd(args)
+    raw = json.loads(out or "[]")
+    items = []
+    for inst in raw:
+        items.append(
+            {
+                "id": str(inst.get("id", "")),
+                "account": (inst.get("account") or {}).get("login", ""),
+                "repository_selection": inst.get("repository_selection", ""),
+            }
+        )
+    return items
+
+
+def fetch_gh_repos():
+    out = run_cmd(
+        ["gh", "repo", "list", "--limit", "300", "--json", "name,nameWithOwner,isPrivate,isArchived,isFork,updatedAt"]
+    )
+    return json.loads(out or "[]")
+
+
+def filter_repos_by_regex(repos, include_regex="", exclude_regex="", visibility="all", exclude_archived=True, exclude_forks=False):
+    inc_re = re.compile(include_regex) if include_regex else None
+    exc_re = re.compile(exclude_regex) if exclude_regex else None
+    matched = []
+    for r in repos:
+        if exclude_archived and r.get("isArchived"):
+            continue
+        if exclude_forks and r.get("isFork"):
+            continue
+        is_priv = bool(r.get("isPrivate"))
+        if visibility == "private" and not is_priv:
+            continue
+        if visibility == "public" and is_priv:
+            continue
+        name = r.get("name", "")
+        full = r.get("nameWithOwner", name)
+        if inc_re and not (inc_re.search(name) or inc_re.search(full)):
+            continue
+        if exc_re and (exc_re.search(name) or exc_re.search(full)):
+            continue
+        matched.append(name)
+    return sorted(set(matched))
+
+
+def resolve_template_repos(tpl: dict):
+    mode = tpl.get("repo_mode") or ("manual" if tpl.get("repositories") else "all")
+    if mode == "all":
+        return []
+    if mode == "manual":
+        return [str(r).strip().split("/")[-1] for r in (tpl.get("repositories") or []) if str(r).strip()]
+    if mode == "regex":
+        all_repos = fetch_gh_repos()
+        matches = filter_repos_by_regex(
+            all_repos,
+            include_regex=tpl.get("repo_include_regex", ""),
+            exclude_regex=tpl.get("repo_exclude_regex", ""),
+            visibility=tpl.get("repo_visibility", "all"),
+            exclude_archived=tpl.get("exclude_archived", True),
+            exclude_forks=tpl.get("exclude_forks", False),
+        )
+        if not matches:
+            raise ValueError("正则未匹配到任何仓库，已中止签发")
+        return matches
+    return []
+
+
+def compute_ttl_seconds(tpl: dict) -> int:
+    val = max(1, int(tpl.get("ttl_value") or 30))
+    unit = tpl.get("ttl_unit") or "minutes"
+    if unit == "seconds":
+        return val
+    if unit == "hours":
+        return val * 3600
+    return val * 60
+
+
+def build_batch_name(tpl: dict) -> str:
+    tid = tpl["id"]
+    with LOCK:
+        SEQ_COUNTER[tid] = SEQ_COUNTER.get(tid, 0) + 1
+        seq = SEQ_COUNTER[tid]
+    dt = now_local()
+    pattern = (tpl.get("naming_pattern") or "{template}-{date}-{seq}").strip()
+    name = (
+        pattern.replace("{template}", tpl["name"])
+        .replace("{date}", dt.strftime("%Y%m%d"))
+        .replace("{time}", dt.strftime("%H%M%S"))
+        .replace("{seq}", str(seq))
+    )
+    regex = (tpl.get("name_regex") or "").strip()
+    if regex and not re.fullmatch(regex, name):
+        raise ValueError(f"生成的批次名 '{name}' 不符合命名正则: {regex}")
+    return name
+
+
+def cli_generate_token(app_cfg: dict, repos: list, permissions: dict, settings: dict):
+    client_id = str(app_cfg.get("client_id", "")).strip()
+    installation_id = str(app_cfg.get("installation_id", "")).strip()
+    pem_path = str(Path(str(app_cfg.get("pem_path", "")).strip()).expanduser())
+    hostname = str(app_cfg.get("hostname", "api.github.com")).strip() or "api.github.com"
+    if not client_id or not installation_id or not pem_path:
+        raise ValueError("App 缺少 ID、Installation ID 或私钥路径")
+    if not Path(pem_path).is_file():
+        raise FileNotFoundError(f"私钥文件不存在: {pem_path}")
+
+    clean_repos = [r.strip().split("/")[-1] for r in (repos or []) if str(r).strip()]
+    clean_perms = {
+        str(k).strip(): str(v).strip()
+        for k, v in (permissions or {}).items()
+        if str(k).strip() and str(v).strip() in ("read", "write", "admin")
+    }
+
+    if not clean_repos and not clean_perms:
+        args = [
+            "gh", "token", "generate",
+            "--app-id", client_id,
+            "--installation-id", installation_id,
+            "--key", pem_path,
+        ]
+        if hostname != "api.github.com":
+            args += ["--hostname", hostname]
+        out = run_cmd(args)
+        return json.loads(out), "gh-token"
+
+    jwt_dur = max(1, min(10, int(settings.get("jwt_duration_min") or 5)))
+    jwt_args = [
+        "gh", "token", "generate",
+        "--app-id", client_id,
+        "--key", pem_path,
+        "--jwt",
+        "--duration", str(jwt_dur),
+    ]
+    if hostname != "api.github.com":
+        jwt_args += ["--hostname", hostname]
+    jwt_raw = run_cmd(jwt_args).strip()
+    try:
+        app_jwt = json.loads(jwt_raw).get("token", jwt_raw)
+    except Exception:
+        app_jwt = jwt_raw
+
+    body = {}
+    if clean_repos:
+        body["repositories"] = clean_repos
+    if clean_perms:
+        body["permissions"] = clean_perms
+
+    api_ver = str(settings.get("api_version") or "2026-03-10").strip()
+    api_args = [
+        "gh", "api",
+        "--method", "POST",
+        f"/app/installations/{installation_id}/access_tokens",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", f"Authorization: Bearer {app_jwt}",
+        "-H", f"X-GitHub-Api-Version: {api_ver}",
+        "--input", "-",
+    ]
+    if hostname != "api.github.com":
+        api_args += ["--hostname", hostname]
+    out = run_cmd(api_args, stdin_text=json.dumps(body))
+    return json.loads(out), "gh-token(jwt)+gh-api"
+
+
+def cli_revoke_token(token: str, hostname: str = "api.github.com"):
+    tok = token.strip()
+    if not tok:
+        raise ValueError("Token 不能为空")
+    args = ["gh", "token", "revoke", "--token", tok]
+    if hostname and hostname != "api.github.com":
+        args += ["--hostname", hostname]
+    run_cmd(args)
+    return True
+
+
+def write_clipboard(text: str) -> str:
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        try:
+            subprocess.run(cmd, input=text, text=True, timeout=5, check=True)
+            return cmd[0]
+        except Exception:
+            continue
+    return ""
+
+
+def send_notifications(title: str, body: str, payload: dict, settings: dict):
+    results = []
+    lan_only = settings.get("lan_only", True)
+
+    if settings.get("desktop_notify", True):
+        try:
+            subprocess.run(["notify-send", title, body], timeout=5, check=False)
+            results.append("桌面通知")
+        except Exception as e:
+            results.append(f"桌面通知失败:{e}")
+
+    if settings.get("webhook_enabled") and settings.get("webhook_url"):
+        url = settings["webhook_url"].strip()
+        host = urllib.parse.urlparse(url).hostname or ""
+        try:
+            assert_network_policy(host, lan_only, "Webhook")
+            headers = {"Content-Type": "application/json"}
+            if isinstance(settings.get("webhook_headers"), dict):
+                headers.update(settings["webhook_headers"])
+            resp = requests.post(url, json={"title": title, "body": body, **payload}, headers=headers, timeout=8)
+            results.append(f"Webhook({resp.status_code})")
+        except Exception as e:
+            results.append(f"Webhook拦截/失败:{e}")
+
+    if settings.get("smtp_enabled") and settings.get("smtp_host") and settings.get("smtp_to"):
+        host = settings["smtp_host"].strip()
+        try:
+            assert_network_policy(host, lan_only, "SMTP")
+            msg = EmailMessage()
+            msg["Subject"] = title
+            msg["From"] = settings.get("smtp_from") or "gh-token@localhost"
+            msg["To"] = settings["smtp_to"]
+            msg.set_content(body)
+            with smtplib.SMTP(host, int(settings.get("smtp_port") or 1025), timeout=8) as s:
+                s.send_message(msg)
+            results.append("本地SMTP")
+        except Exception as e:
+            results.append(f"SMTP拦截/失败:{e}")
+
+    return results
+
+
+def issue_from_template(tpl_id: str, trigger_source: str = "manual", notify: bool = True):
+    cfg = load_config()
+    tpl = next((t for t in cfg["templates"] if t["id"] == tpl_id or t["name"] == tpl_id), None)
+    if not tpl:
+        raise ValueError(f"模板不存在: {tpl_id}")
+    app = next((a for a in cfg["apps"] if a["id"] == tpl.get("app_id")), None)
+    if not app:
+        raise ValueError("模板未绑定有效的 GitHub App")
+
+    settings = cfg["settings"]
+    batch_name = build_batch_name(tpl)
+    repos = resolve_template_repos(tpl)
+
+    if tpl.get("revoke_previous", True):
+        with LOCK:
+            prev_tokens = [x for x in ISSUED_TOKENS if x["template_id"] == tpl["id"] and not x["revoked"]]
+        for prev in prev_tokens:
+            try:
+                cli_revoke_token(prev["token"], prev.get("hostname", "api.github.com"))
+                prev["revoked"] = True
+                add_log("auto_revoke_prev", prev["batch_name"], "新签发前自动吊销上一枚有效 Token")
+            except Exception as e:
+                add_log("revoke_error", prev["batch_name"], str(e))
+
+    res, engine = cli_generate_token(app, repos, tpl.get("permissions") or {}, settings)
+    issued_dt = now_local()
+    exp_mode = tpl.get("expiry_mode") or "natural"
+    auto_revoke_at = None
+    rotate_until_ts = None
+    next_rotate_ts = None
+
+    if exp_mode == "auto_revoke":
+        ttl_sec = compute_ttl_seconds(tpl)
+        revoke_dt = issued_dt + datetime.timedelta(seconds=ttl_sec)
+        auto_revoke_at = revoke_dt.isoformat()
+    elif exp_mode == "auto_rotate":
+        total_sec = compute_ttl_seconds(tpl)
+        rot_min = max(1, min(55, int(tpl.get("rotate_interval_min") or 45)))
+        rotate_until_ts = time.time() + total_sec
+        next_rotate_ts = time.time() + rot_min * 60
+        revoke_dt = issued_dt + datetime.timedelta(seconds=min(total_sec, rot_min * 60 + 60))
+        auto_revoke_at = revoke_dt.isoformat()
+
+    record = {
+        "id": uuid.uuid4().hex[:12],
+        "template_id": tpl["id"],
+        "template_name": tpl["name"],
+        "batch_name": batch_name,
+        "hostname": app.get("hostname") or "api.github.com",
+        "engine": engine,
+        "token": res.get("token", ""),
+        "issued_at": issued_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "expires_at": res.get("expires_at", ""),
+        "auto_revoke_at": auto_revoke_at,
+        "rotate_until_ts": rotate_until_ts,
+        "next_rotate_ts": next_rotate_ts,
+        "permissions": res.get("permissions", tpl.get("permissions") or {}),
+        "repositories": [r.get("name", "") for r in res.get("repositories", [])] or repos,
+        "revoked": False,
+        "trigger": trigger_source,
+    }
+    with LOCK:
+        ISSUED_TOKENS.insert(0, record)
+        del ISSUED_TOKENS[100:]
+
+    clip_used = ""
+    if tpl.get("auto_copy") or (trigger_source != "manual" and settings.get("clipboard_auto")):
+        clip_used = write_clipboard(record["token"])
+
+    add_log(
+        "issue",
+        batch_name,
+        f"触发={trigger_source}, 引擎={engine}, 仓库={len(record['repositories']) or '全部'}"
+        + (f", 剪贴板={clip_used}" if clip_used else ""),
+    )
+
+    if notify:
+        msg = f"批次: {batch_name}\n仓库: {', '.join(record['repositories']) if record['repositories'] else '全部已授权'}\n到期: {record['auto_revoke_at'] or record['expires_at']}"
+        send_notifications(
+            f"GitHub Token 已签发: {tpl['name']}",
+            msg,
+            {"event": "token_issued", "batch_name": batch_name, "template": tpl["name"], "expires_at": record["expires_at"]},
+            settings,
+        )
+    return record
+
+
+def compute_next_run(job: dict, ref_dt: datetime.datetime) -> datetime.datetime:
+    trig = job.get("trigger_type") or "interval"
+    if trig == "interval":
+        val = max(1, int(job.get("interval_value") or 60))
+        unit = job.get("interval_unit") or "minutes"
+        delta = datetime.timedelta(minutes=val) if unit == "minutes" else datetime.timedelta(hours=val) if unit == "hours" else datetime.timedelta(days=val)
+        return ref_dt + delta
+    hh, mm = [int(x) for x in (job.get("time_of_day") or "09:00").split(":", 1)]
+    cand = ref_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if trig == "daily":
+        if cand <= ref_dt:
+            cand += datetime.timedelta(days=1)
+        return cand
+    target_wd = int(job.get("weekday") or 0) % 7
+    days_ahead = (target_wd - ref_dt.weekday()) % 7
+    cand = cand + datetime.timedelta(days=days_ahead)
+    if cand <= ref_dt:
+        cand += datetime.timedelta(days=7)
+    return cand
+
+
+def scheduler_loop():
+    while True:
+        try:
+            now_dt = now_local()
+            now_ts = time.time()
+            cfg = load_config()
+            settings = cfg["settings"]
+
+            with LOCK:
+                active_tokens = [x for x in ISSUED_TOKENS if not x["revoked"]]
+
+            for item in active_tokens:
+                if item.get("next_rotate_ts") and item.get("rotate_until_ts"):
+                    if now_ts >= item["next_rotate_ts"] and now_ts < item["rotate_until_ts"]:
+                        item["next_rotate_ts"] = None
+                        try:
+                            new_rec = issue_from_template(item["template_id"], trigger_source="auto_rotate", notify=True)
+                            new_rec["rotate_until_ts"] = item["rotate_until_ts"]
+                            add_log("auto_rotate", item["batch_name"], f"已轮换为 {new_rec['batch_name']}")
+                        except Exception as e:
+                            add_log("rotate_error", item["batch_name"], str(e))
+
+                if item.get("auto_revoke_at") and not item["revoked"]:
+                    try:
+                        rev_dt = datetime.datetime.fromisoformat(item["auto_revoke_at"])
+                        if now_dt >= rev_dt:
+                            cli_revoke_token(item["token"], item.get("hostname", "api.github.com"))
+                            item["revoked"] = True
+                            add_log("auto_revoke", item["batch_name"], "到达设定存活时间，已自动吊销")
+                            send_notifications(
+                                f"GitHub Token 已自动吊销: {item['template_name']}",
+                                f"批次 {item['batch_name']} 已按策略自动吊销。",
+                                {"event": "token_revoked", "batch_name": item["batch_name"]},
+                                settings,
+                            )
+                    except Exception as e:
+                        add_log("auto_revoke_error", item["batch_name"], str(e))
+                        item["auto_revoke_at"] = None
+
+            changed = False
+            for job in cfg.get("automations", []):
+                if not job.get("enabled", True):
+                    continue
+                next_iso = job.get("next_run_at")
+                if not next_iso:
+                    job["next_run_at"] = compute_next_run(job, now_dt).strftime("%Y-%m-%d %H:%M:%S")
+                    changed = True
+                    continue
+                try:
+                    due_dt = datetime.datetime.strptime(next_iso, "%Y-%m-%d %H:%M:%S").replace(tzinfo=now_dt.tzinfo)
+                except Exception:
+                    job["next_run_at"] = compute_next_run(job, now_dt).strftime("%Y-%m-%d %H:%M:%S")
+                    changed = True
+                    continue
+                if now_dt >= due_dt:
+                    job["last_run_at"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+                    job["next_run_at"] = compute_next_run(job, now_dt).strftime("%Y-%m-%d %H:%M:%S")
+                    changed = True
+                    try:
+                        issue_from_template(job["template_id"], trigger_source=f"schedule:{job['name']}", notify=job.get("notify", True))
+                    except Exception as e:
+                        add_log("schedule_error", job["name"], str(e))
+            if changed:
+                save_config(cfg)
+        except Exception as e:
+            add_log("scheduler_error", "engine", str(e))
+        time.sleep(2)
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, code: int, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8") or "{}")
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            if path in ("/", "/index.html"):
+                body = UI_FILE.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/state":
+                cfg = load_config()
+                with LOCK:
+                    self._send_json(
+                        200,
+                        {
+                            "apps": cfg["apps"],
+                            "templates": cfg["templates"],
+                            "automations": cfg["automations"],
+                            "settings": cfg["settings"],
+                            "pem_files": list_pem_files(),
+                            "issued_tokens": list(ISSUED_TOKENS),
+                            "logs": list(LOGS),
+                        },
+                    )
+                return
+            if path == "/api/repos":
+                return self._send_json(200, fetch_gh_repos())
+            self._send_json(404, {"error": "Not found"})
+        except Exception as e:
+            self._send_json(500, {"error": str(e)})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            data = self._read_json()
+
+            if path == "/api/repos/preview":
+                matches = filter_repos_by_regex(
+                    fetch_gh_repos(),
+                    include_regex=str(data.get("include_regex", "")).strip(),
+                    exclude_regex=str(data.get("exclude_regex", "")).strip(),
+                    visibility=str(data.get("visibility", "all")),
+                    exclude_archived=bool(data.get("exclude_archived", True)),
+                    exclude_forks=bool(data.get("exclude_forks", False)),
+                )
+                return self._send_json(200, {"matches": matches})
+
+            if path == "/api/apps":
+                name = str(data.get("name", "")).strip()
+                client_id = str(data.get("client_id", "")).strip()
+                if not name or not client_id:
+                    return self._send_json(400, {"error": "名称与 App/Client ID 必填"})
+                cfg = load_config()
+                item = {
+                    "id": uuid.uuid4().hex[:12],
+                    "name": name,
+                    "client_id": client_id,
+                    "hostname": str(data.get("hostname", "api.github.com")).strip() or "api.github.com",
+                    "installation_id": str(data.get("installation_id", "")).strip(),
+                    "pem_path": str(data.get("pem_path", "")).strip(),
+                }
+                cfg["apps"].append(item)
+                save_config(cfg)
+                add_log("app_create", name, f"ID={client_id}")
+                return self._send_json(200, item)
+
+            if path == "/api/templates":
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    return self._send_json(400, {"error": "模板名称必填"})
+                if data.get("repo_include_regex"):
+                    re.compile(data["repo_include_regex"])
+                if data.get("repo_exclude_regex"):
+                    re.compile(data["repo_exclude_regex"])
+                if data.get("name_regex"):
+                    re.compile(data["name_regex"])
+                cfg = load_config()
+                item = {
+                    "id": uuid.uuid4().hex[:12],
+                    "name": name,
+                    "app_id": str(data.get("app_id", "")).strip(),
+                    "description": str(data.get("description", "")).strip(),
+                    "naming_pattern": str(data.get("naming_pattern", "{template}-{date}-{seq}")).strip(),
+                    "name_regex": str(data.get("name_regex", "")).strip(),
+                    "expiry_mode": str(data.get("expiry_mode", "natural")),
+                    "ttl_value": max(1, int(data.get("ttl_value") or 30)),
+                    "ttl_unit": str(data.get("ttl_unit", "minutes")),
+                    "rotate_interval_min": max(1, min(55, int(data.get("rotate_interval_min") or 45))),
+                    "revoke_previous": bool(data.get("revoke_previous", True)),
+                    "auto_copy": bool(data.get("auto_copy", False)),
+                    "repo_mode": str(data.get("repo_mode", "all")),
+                    "repo_visibility": str(data.get("repo_visibility", "all")),
+                    "repo_include_regex": str(data.get("repo_include_regex", "")).strip(),
+                    "repo_exclude_regex": str(data.get("repo_exclude_regex", "")).strip(),
+                    "exclude_archived": bool(data.get("exclude_archived", True)),
+                    "exclude_forks": bool(data.get("exclude_forks", False)),
+                    "repositories": [str(r).strip() for r in (data.get("repositories") or []) if str(r).strip()],
+                    "permissions": data.get("permissions") or {},
+                }
+                cfg["templates"].append(item)
+                save_config(cfg)
+                add_log("template_create", name, f"模式={item['expiry_mode']}, 仓库={item['repo_mode']}")
+                return self._send_json(200, item)
+
+            if path == "/api/automations":
+                name = str(data.get("name", "")).strip()
+                tpl_id = str(data.get("template_id", "")).strip()
+                if not name or not tpl_id:
+                    return self._send_json(400, {"error": "任务名称与绑定模板必填"})
+                cfg = load_config()
+                item = {
+                    "id": uuid.uuid4().hex[:12],
+                    "name": name,
+                    "template_id": tpl_id,
+                    "trigger_type": str(data.get("trigger_type", "interval")),
+                    "interval_value": max(1, int(data.get("interval_value") or 60)),
+                    "interval_unit": str(data.get("interval_unit", "minutes")),
+                    "time_of_day": str(data.get("time_of_day", "09:00")),
+                    "weekday": int(data.get("weekday") or 0),
+                    "enabled": bool(data.get("enabled", True)),
+                    "notify": bool(data.get("notify", True)),
+                    "last_run_at": "",
+                }
+                item["next_run_at"] = compute_next_run(item, now_local()).strftime("%Y-%m-%d %H:%M:%S")
+                cfg["automations"].append(item)
+                save_config(cfg)
+                add_log("automation_create", name, f"下次执行={item['next_run_at']}")
+                return self._send_json(200, item)
+
+            if path == "/api/pem/upload":
+                filename = str(data.get("filename", "private-key.pem")).strip()
+                content = str(data.get("content", ""))
+                if "PRIVATE KEY" not in content:
+                    return self._send_json(400, {"error": "文件内容不是有效的 PEM 私钥"})
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename))
+                if not safe_name.endswith(".pem"):
+                    safe_name += ".pem"
+                ensure_config_dir()
+                target = CONFIG_DIR / safe_name
+                target.write_text(content, encoding="utf-8")
+                os.chmod(target, 0o600)
+                add_log("pem_upload", safe_name, str(target))
+                return self._send_json(200, {"path": str(target)})
+
+            if path == "/api/installations/detect":
+                items = cli_list_installations(
+                    str(data.get("client_id", "")),
+                    str(data.get("pem_path", "")),
+                    str(data.get("hostname", "api.github.com")),
+                )
+                return self._send_json(200, items)
+
+            m_gen = re.fullmatch(r"/api/templates/([A-Za-z0-9_-]+)/generate", path)
+            if m_gen:
+                rec = issue_from_template(m_gen.group(1), trigger_source="manual", notify=True)
+                return self._send_json(200, rec)
+
+            m_run = re.fullmatch(r"/api/automations/([A-Za-z0-9_-]+)/run", path)
+            if m_run:
+                cfg = load_config()
+                job = next((j for j in cfg["automations"] if j["id"] == m_run.group(1)), None)
+                if not job:
+                    return self._send_json(404, {"error": "任务不存在"})
+                rec = issue_from_template(job["template_id"], trigger_source=f"manual-job:{job['name']}", notify=job.get("notify", True))
+                job["last_run_at"] = iso_now()
+                save_config(cfg)
+                return self._send_json(200, rec)
+
+            if path == "/api/tokens/revoke":
+                tok = str(data.get("token", "")).strip()
+                cli_revoke_token(tok)
+                with LOCK:
+                    for item in ISSUED_TOKENS:
+                        if item["token"] == tok:
+                            item["revoked"] = True
+                add_log("manual_revoke", tok[:12] + "...", "手动吊销成功")
+                return self._send_json(200, {"ok": True})
+
+            if path == "/api/tokens/revoke-all":
+                count = 0
+                with LOCK:
+                    targets = [x for x in ISSUED_TOKENS if not x["revoked"]]
+                for item in targets:
+                    try:
+                        cli_revoke_token(item["token"], item.get("hostname", "api.github.com"))
+                        item["revoked"] = True
+                        count += 1
+                    except Exception:
+                        pass
+                add_log("revoke_all", f"{count} 枚", "批量吊销完成")
+                return self._send_json(200, {"revoked": count})
+
+            if path == "/api/notify/test":
+                cfg = load_config()
+                results = send_notifications(
+                    "GitHub Token CLI 控制台测试通知",
+                    f"测试时间：{iso_now()}（网络策略：{'仅本地/局域网' if cfg['settings'].get('lan_only', True) else '已放行外网'}）",
+                    {"event": "test"},
+                    cfg["settings"],
+                )
+                add_log("notify_test", "all", ", ".join(results))
+                return self._send_json(200, {"results": results})
+
+            self._send_json(404, {"error": "Not found"})
+        except Exception as e:
+            self._send_json(400, {"error": str(e)})
+
+    def do_PUT(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            data = self._read_json()
+            cfg = load_config()
+
+            if path == "/api/settings":
+                lan_only = bool(data.get("lan_only", True))
+                if data.get("webhook_enabled") and data.get("webhook_url"):
+                    assert_network_policy(urllib.parse.urlparse(data["webhook_url"]).hostname or "", lan_only, "Webhook")
+                if data.get("smtp_enabled") and data.get("smtp_host"):
+                    assert_network_policy(data["smtp_host"], lan_only, "SMTP")
+                cfg["settings"].update(
+                    {
+                        "lan_only": lan_only,
+                        "api_version": str(data.get("api_version", "2026-03-10")).strip(),
+                        "jwt_duration_min": max(1, min(10, int(data.get("jwt_duration_min") or 5))),
+                        "desktop_notify": bool(data.get("desktop_notify", True)),
+                        "clipboard_auto": bool(data.get("clipboard_auto", False)),
+                        "webhook_enabled": bool(data.get("webhook_enabled", False)),
+                        "webhook_url": str(data.get("webhook_url", "")).strip(),
+                        "webhook_headers": data.get("webhook_headers") or {},
+                        "smtp_enabled": bool(data.get("smtp_enabled", False)),
+                        "smtp_host": str(data.get("smtp_host", "127.0.0.1")).strip(),
+                        "smtp_port": int(data.get("smtp_port") or 1025),
+                        "smtp_from": str(data.get("smtp_from", "")).strip(),
+                        "smtp_to": str(data.get("smtp_to", "")).strip(),
+                    }
+                )
+                save_config(cfg)
+                add_log("settings_update", "global", f"lan_only={lan_only}")
+                return self._send_json(200, cfg["settings"])
+
+            m_app = re.fullmatch(r"/api/apps/([A-Za-z0-9_-]+)", path)
+            if m_app:
+                for a in cfg["apps"]:
+                    if a["id"] == m_app.group(1):
+                        for k in ("name", "client_id", "hostname", "installation_id", "pem_path"):
+                            if k in data:
+                                a[k] = str(data[k]).strip()
+                        save_config(cfg)
+                        return self._send_json(200, a)
+                return self._send_json(404, {"error": "App 不存在"})
+
+            m_tpl = re.fullmatch(r"/api/templates/([A-Za-z0-9_-]+)", path)
+            if m_tpl:
+                if data.get("repo_include_regex"):
+                    re.compile(data["repo_include_regex"])
+                if data.get("repo_exclude_regex"):
+                    re.compile(data["repo_exclude_regex"])
+                if data.get("name_regex"):
+                    re.compile(data["name_regex"])
+                for t in cfg["templates"]:
+                    if t["id"] == m_tpl.group(1):
+                        t.update(data)
+                        t["id"] = m_tpl.group(1)
+                        save_config(cfg)
+                        add_log("template_update", t["name"], f"模式={t.get('expiry_mode')}")
+                        return self._send_json(200, t)
+                return self._send_json(404, {"error": "模板不存在"})
+
+            m_auto = re.fullmatch(r"/api/automations/([A-Za-z0-9_-]+)", path)
+            if m_auto:
+                for j in cfg["automations"]:
+                    if j["id"] == m_auto.group(1):
+                        j.update(data)
+                        j["id"] = m_auto.group(1)
+                        j["next_run_at"] = compute_next_run(j, now_local()).strftime("%Y-%m-%d %H:%M:%S")
+                        save_config(cfg)
+                        add_log("automation_update", j["name"], f"enabled={j.get('enabled')}")
+                        return self._send_json(200, j)
+                return self._send_json(404, {"error": "任务不存在"})
+
+            self._send_json(404, {"error": "Not found"})
+        except Exception as e:
+            self._send_json(400, {"error": str(e)})
+
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            cfg = load_config()
+            for prefix, key in (("/api/apps/", "apps"), ("/api/templates/", "templates"), ("/api/automations/", "automations")):
+                if path.startswith(prefix):
+                    item_id = path[len(prefix):]
+                    cfg[key] = [x for x in cfg[key] if x["id"] != item_id]
+                    save_config(cfg)
+                    add_log(f"{key}_delete", item_id, "已删除")
+                    return self._send_json(200, {"ok": True})
+            self._send_json(404, {"error": "Not found"})
+        except Exception as e:
+            self._send_json(400, {"error": str(e)})
+
+
+def cmd_serve(host: str, port: int):
+    ensure_config_dir()
+    t = threading.Thread(target=scheduler_loop, daemon=True)
+    t.start()
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"gh-token-studio listening on http://{host}:{port}", flush=True)
+    server.serve_forever()
+
+
+def cmd_list():
+    cfg = load_config()
+    for t in cfg["templates"]:
+        print(f"{t['name']}\trepo_mode={t.get('repo_mode','all')}\texpiry={t.get('expiry_mode','natural')}\tperms={len(t.get('permissions') or {})}")
+
+
+def cmd_gen(name: str, raw_json: bool):
+    rec = issue_from_template(name, trigger_source="cli", notify=False)
+    print(json.dumps(rec, ensure_ascii=False, indent=2) if raw_json else rec["token"])
+
+
+def cmd_revoke(token: str):
+    cli_revoke_token(token)
+    print("OK")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="gh-token-studio")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_serve = sub.add_parser("serve")
+    p_serve.add_argument("--host", default=DEFAULT_HOST)
+    p_serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+
+    sub.add_parser("list")
+    p_gen = sub.add_parser("gen")
+    p_gen.add_argument("template")
+    p_gen.add_argument("--json", action="store_true")
+
+    p_rev = sub.add_parser("revoke")
+    p_rev.add_argument("token")
+
+    args = parser.parse_args()
+    if args.cmd in (None, "serve"):
+        cmd_serve(getattr(args, "host", DEFAULT_HOST), getattr(args, "port", DEFAULT_PORT))
+    elif args.cmd == "list":
+        cmd_list()
+    elif args.cmd == "gen":
+        cmd_gen(args.template, args.json)
+    elif args.cmd == "revoke":
+        cmd_revoke(args.token)
+
+
+if __name__ == "__main__":
+    main()

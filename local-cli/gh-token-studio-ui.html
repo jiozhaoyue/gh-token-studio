@@ -1,0 +1,1451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GitHub Token CLI 控制台</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1f2630;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #2f81f7;
+    --accent-hover: #1f6feb;
+    --ok: #238636;
+    --ok-text: #3fb950;
+    --warn: #d29922;
+    --danger: #da3633;
+    --danger-text: #f85149;
+    --radius: 8px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    font-size: 14px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .tab-btn.active {
+    background: var(--panel-2);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  main { max-width: 1400px; margin: 0 auto; padding: 18px 20px 48px; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 330px 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .card-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .section-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    margin: 16px 0 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .list-item {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    border-radius: 6px;
+    margin-bottom: 8px;
+    cursor: pointer;
+  }
+  .list-item:hover, .list-item.selected { border-color: var(--accent); }
+  .list-item.selected { box-shadow: 0 0 0 1px var(--accent); }
+  .list-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .list-name { font-weight: 600; font-size: 13px; }
+  .list-meta { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: 1;
+    min-width: 180px;
+    margin-bottom: 12px;
+  }
+  label { font-size: 12px; color: var(--muted); }
+  input[type="text"], input[type="number"], input[type="password"], input[type="time"], select, textarea {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 13px;
+    font-family: inherit;
+    width: 100%;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  .checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .checkbox-row input { width: auto; }
+  .btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    text-decoration: none;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-ok { background: var(--ok); border-color: #2ea043; color: #fff; }
+  .btn-danger { background: rgba(218, 54, 51, 0.14); border-color: rgba(248, 81, 73, 0.5); color: var(--danger-text); }
+  .btn-sm { padding: 4px 8px; font-size: 12px; }
+  .perm-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .perm-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+  .perm-item.active { border-color: var(--accent); background: rgba(47, 129, 247, 0.08); }
+  .perm-item span { font-size: 12px; }
+  .perm-item select { width: 82px; padding: 3px 5px; font-size: 12px; }
+  .box {
+    border: 1px solid var(--border);
+    background: var(--bg);
+    border-radius: 6px;
+    padding: 10px;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .chip button {
+    background: none; border: none; color: var(--muted); cursor: pointer; padding: 0; font-size: 14px;
+  }
+  .repo-picker {
+    max-height: 180px;
+    overflow-y: auto;
+    border-top: 1px solid var(--border);
+    margin-top: 8px;
+    padding-top: 8px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 4px;
+  }
+  .repo-opt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .repo-opt:hover { background: var(--panel-2); }
+  .token-card {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    border-radius: 6px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    word-break: break-all;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin: 8px 0;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .badge.ok { color: var(--ok-text); border-color: rgba(63, 185, 80, 0.4); }
+  .badge.warn { color: var(--warn); border-color: rgba(210, 153, 34, 0.4); }
+  .badge.revoked { color: var(--danger-text); border-color: rgba(248, 81, 73, 0.4); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { border-bottom: 1px solid var(--border); padding: 8px; text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: var(--panel-2);
+    border: 1px solid var(--accent);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+    display: none;
+    z-index: 99;
+    max-width: 440px;
+  }
+  .empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GitHub Token CLI 控制台</h1>
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="templates">预设模板</button>
+    <button class="tab-btn" data-tab="automations">定时自动化</button>
+    <button class="tab-btn" data-tab="tokens">签发与吊销</button>
+    <button class="tab-btn" data-tab="apps">GitHub App</button>
+    <button class="tab-btn" data-tab="notify">通知与网络</button>
+    <button class="tab-btn" data-tab="logs">运行日志</button>
+  </div>
+</header>
+
+<main>
+  <!-- 预设模板 -->
+  <section id="view-templates" class="view active">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">模板列表</h2>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-primary btn-sm" id="btn-new-tpl">新建</button>
+            <button class="btn btn-sm" id="btn-export-cfg">导出</button>
+          </div>
+        </div>
+        <div id="tpl-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title" id="tpl-form-title">新建模板</h2>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-ok btn-sm" id="btn-gen-current" style="display:none;">签发 Token</button>
+            <button class="btn btn-sm" id="btn-dup-tpl" style="display:none;">复制</button>
+            <button class="btn btn-danger btn-sm" id="btn-del-tpl" style="display:none;">删除</button>
+          </div>
+        </div>
+
+        <input type="hidden" id="tpl-id" />
+        <div class="row">
+          <div class="field">
+            <label>模板名称</label>
+            <input type="text" id="tpl-name" placeholder="例如：ops-读写" />
+          </div>
+          <div class="field">
+            <label>关联 GitHub App</label>
+            <select id="tpl-app-id"></select>
+          </div>
+          <div class="field">
+            <label>备注</label>
+            <input type="text" id="tpl-desc" placeholder="可选" />
+          </div>
+        </div>
+
+        <div class="section-title">命名模板与正则校验</div>
+        <div class="row">
+          <div class="field">
+            <label>签发批次命名模式（支持 {template} {date} {time} {seq}）</label>
+            <input type="text" id="tpl-naming-pattern" placeholder="{template}-{date}-{seq}" />
+          </div>
+          <div class="field">
+            <label>批次命名校验正则（可选）</label>
+            <input type="text" id="tpl-name-regex" placeholder="^[A-Za-z0-9._-]+$" />
+          </div>
+        </div>
+
+        <div class="section-title">过期时间与自动销毁策略</div>
+        <div class="row">
+          <div class="field">
+            <label>生命周期策略</label>
+            <select id="tpl-expiry-mode">
+              <option value="natural">自然到期（不主动吊销，遵循上游 1 小时上限）</option>
+              <option value="auto_revoke">到点自动吊销（自定义秒/分/小时）</option>
+              <option value="auto_rotate">长周期自动轮换（自动续签并可选吊销旧 Token）</option>
+            </select>
+          </div>
+          <div class="field" id="ttl-val-wrap">
+            <label>时长数值</label>
+            <input type="number" id="tpl-ttl-value" min="1" value="30" />
+          </div>
+          <div class="field" id="ttl-unit-wrap">
+            <label>时间单位</label>
+            <select id="tpl-ttl-unit">
+              <option value="seconds">秒</option>
+              <option value="minutes" selected>分钟</option>
+              <option value="hours">小时</option>
+            </select>
+          </div>
+          <div class="field" id="rotate-wrap" style="display:none;">
+            <label>轮换间隔（分钟，1-55）</label>
+            <input type="number" id="tpl-rotate-interval" min="1" max="55" value="45" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <label class="checkbox-row">
+            <input type="checkbox" id="tpl-revoke-previous" checked />
+            轮换或重签时自动吊销同模板上一枚有效 Token
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="tpl-auto-copy" />
+            签发后自动写入系统剪贴板
+          </label>
+        </div>
+
+        <div class="section-title">目标仓库选择（支持手动多选与命名正则递归匹配）</div>
+        <div class="row">
+          <div class="field">
+            <label>仓库匹配模式</label>
+            <select id="tpl-repo-mode">
+              <option value="all">全部已授权仓库</option>
+              <option value="manual">手动指定仓库列表</option>
+              <option value="regex">命名正则自动筛选</option>
+            </select>
+          </div>
+          <div class="field" id="repo-vis-wrap" style="display:none;">
+            <label>可见性过滤</label>
+            <select id="tpl-repo-visibility">
+              <option value="all">全部</option>
+              <option value="private">仅私有</option>
+              <option value="public">仅公开</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="repo-manual-panel" class="box" style="display:none;margin-bottom:12px;">
+          <div class="chips" id="tpl-repo-chips"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="text" id="repo-manual-input" placeholder="输入仓库名后回车添加" style="flex:1;" />
+            <button class="btn btn-sm" id="btn-add-repo">添加</button>
+            <button class="btn btn-sm" id="btn-load-repos">拉取账号仓库</button>
+          </div>
+          <input type="text" id="repo-filter" placeholder="筛选仓库..." style="margin-top:8px;display:none;" />
+          <div class="repo-picker" id="repo-picker" style="display:none;"></div>
+        </div>
+
+        <div id="repo-regex-panel" class="box" style="display:none;margin-bottom:12px;">
+          <div class="row">
+            <div class="field">
+              <label>包含正则（匹配仓库名或 owner/name）</label>
+              <input type="text" id="tpl-repo-include-regex" placeholder="例如：^(cross-ops|agent-).*" />
+            </div>
+            <div class="field">
+              <label>排除正则（可选）</label>
+              <input type="text" id="tpl-repo-exclude-regex" placeholder="例如：-archive$" />
+            </div>
+          </div>
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+            <label class="checkbox-row"><input type="checkbox" id="tpl-exclude-archived" checked /> 排除归档仓库</label>
+            <label class="checkbox-row"><input type="checkbox" id="tpl-exclude-forks" /> 排除 Fork 仓库</label>
+            <button class="btn btn-sm" id="btn-preview-regex">预览正则匹配结果</button>
+          </div>
+          <div id="regex-preview-box" class="chips"></div>
+        </div>
+
+        <div class="section-title">细粒度权限矩阵</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
+          <input type="text" id="perm-search" placeholder="搜索权限项（如 contents / actions / members）..." style="max-width:300px;" />
+          <button class="btn btn-sm" onclick="applyPermPreset('ro')">只读代码</button>
+          <button class="btn btn-sm" onclick="applyPermPreset('rw')">代码读写</button>
+          <button class="btn btn-sm" onclick="applyPermPreset('ci')">CI / 工作流</button>
+          <button class="btn btn-sm" onclick="applyPermPreset('clear')">清空全部</button>
+        </div>
+        <label>Repository 权限</label>
+        <div class="perm-grid" id="perm-grid-repo"></div>
+        <label style="display:block;margin-top:12px;">Organization 权限</label>
+        <div class="perm-grid" id="perm-grid-org"></div>
+
+        <div class="field" style="margin-top:12px;">
+          <label>自定义额外权限（JSON，可选）</label>
+          <input type="text" id="tpl-extra-perms" placeholder="{}" />
+        </div>
+
+        <div style="display:flex;gap:10px;margin-top:16px;">
+          <button class="btn btn-primary" id="btn-save-tpl">保存模板</button>
+          <button class="btn" id="btn-reset-tpl">清空表单</button>
+        </div>
+
+        <div id="latest-token-box" style="margin-top:16px;display:none;"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 定时自动化 -->
+  <section id="view-automations" class="view">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">自动化任务</h2>
+          <button class="btn btn-primary btn-sm" id="btn-new-auto">新建任务</button>
+        </div>
+        <div id="auto-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title" id="auto-form-title">新建定时任务</h2>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-ok btn-sm" id="btn-run-auto" style="display:none;">立即执行</button>
+            <button class="btn btn-danger btn-sm" id="btn-del-auto" style="display:none;">删除</button>
+          </div>
+        </div>
+        <input type="hidden" id="auto-id" />
+        <div class="row">
+          <div class="field">
+            <label>任务名称</label>
+            <input type="text" id="auto-name" placeholder="例如：每日定时签发" />
+          </div>
+          <div class="field">
+            <label>绑定模板</label>
+            <select id="auto-tpl-id"></select>
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label>触发模式</label>
+            <select id="auto-trigger-type">
+              <option value="interval">按固定间隔</option>
+              <option value="daily">每日定时</option>
+              <option value="weekly">每周定时</option>
+            </select>
+          </div>
+          <div class="field" id="auto-interval-val-wrap">
+            <label>间隔数值</label>
+            <input type="number" id="auto-interval-value" min="1" value="60" />
+          </div>
+          <div class="field" id="auto-interval-unit-wrap">
+            <label>间隔单位</label>
+            <select id="auto-interval-unit">
+              <option value="minutes">分钟</option>
+              <option value="hours">小时</option>
+              <option value="days">天</option>
+            </select>
+          </div>
+          <div class="field" id="auto-time-wrap" style="display:none;">
+            <label>执行时刻（HH:MM）</label>
+            <input type="time" id="auto-time" value="09:00" />
+          </div>
+          <div class="field" id="auto-weekday-wrap" style="display:none;">
+            <label>星期（0=周一 ... 6=周日）</label>
+            <select id="auto-weekday">
+              <option value="0">周一</option>
+              <option value="1">周二</option>
+              <option value="2">周三</option>
+              <option value="3">周四</option>
+              <option value="4">周五</option>
+              <option value="5">周六</option>
+              <option value="6">周日</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:12px;">
+          <label class="checkbox-row"><input type="checkbox" id="auto-enabled" checked /> 启用任务</label>
+          <label class="checkbox-row"><input type="checkbox" id="auto-notify" checked /> 触发时发送提醒</label>
+        </div>
+        <button class="btn btn-primary" id="btn-save-auto">保存任务</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 签发与吊销 -->
+  <section id="view-tokens" class="view">
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">签发记录与活跃 Token</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input type="text" id="manual-revoke-token" placeholder="粘贴任意 ghs_ token 手动吊销" style="width:280px;" />
+          <button class="btn btn-danger btn-sm" id="btn-manual-revoke">吊销</button>
+          <button class="btn btn-danger btn-sm" id="btn-revoke-all">全部吊销</button>
+        </div>
+      </div>
+      <div id="tokens-list"></div>
+    </div>
+  </section>
+
+  <!-- GitHub App -->
+  <section id="view-apps" class="view">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">已配置 App</h2>
+          <button class="btn btn-primary btn-sm" id="btn-new-app">新建 App</button>
+        </div>
+        <div id="app-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title" id="app-form-title">新建 GitHub App</h2>
+          <button class="btn btn-danger btn-sm" id="btn-del-app" style="display:none;">删除</button>
+        </div>
+        <input type="hidden" id="app-id" />
+        <div class="row">
+          <div class="field">
+            <label>App 名称</label>
+            <input type="text" id="app-name" placeholder="例如：主控 App" />
+          </div>
+          <div class="field">
+            <label>App ID 或 Client ID</label>
+            <input type="text" id="app-client-id" placeholder="123456 或 Iv23li..." />
+          </div>
+          <div class="field">
+            <label>API 主机（默认 api.github.com）</label>
+            <input type="text" id="app-hostname" value="api.github.com" />
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label>私钥文件（.pem）</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="app-pem-path" placeholder="~/.config/gh-app/private-key.pem" />
+              <label class="btn btn-sm" style="margin:0;white-space:nowrap;cursor:pointer;">
+                上传 .pem
+                <input type="file" id="pem-upload-input" accept=".pem" style="display:none;" />
+              </label>
+            </div>
+            <div id="pem-quick-list" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;"></div>
+          </div>
+          <div class="field">
+            <label>Installation ID</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="app-inst-id" placeholder="12345678" />
+              <button class="btn btn-sm" id="btn-detect-inst" style="white-space:nowrap;">CLI 自动获取</button>
+            </div>
+          </div>
+        </div>
+        <div id="inst-detect-result" style="margin-bottom:12px;"></div>
+        <div style="display:flex;gap:10px;">
+          <button class="btn btn-primary" id="btn-save-app">保存 App</button>
+          <a class="btn" href="https://github.com/settings/apps/new" target="_blank" rel="noreferrer">打开 GitHub 新建 App</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 通知与网络设置 -->
+  <section id="view-notify" class="view">
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">通知通道与网络范围设置</h2>
+        <button class="btn btn-sm" id="btn-test-notify">发送测试提醒</button>
+      </div>
+
+      <div class="section-title">网络安全边界</div>
+      <div class="row">
+        <label class="checkbox-row">
+          <input type="checkbox" id="set-lan-only" checked />
+          严格限定仅本地与局域网（拒绝一切公网 Webhook / 外部邮箱服务器）
+        </label>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <div class="field">
+          <label>GitHub API Version</label>
+          <input type="text" id="set-api-version" value="2026-03-10" />
+        </div>
+        <div class="field">
+          <label>JWT 签发有效期（分钟，1-10）</label>
+          <input type="number" id="set-jwt-duration" min="1" max="10" value="5" />
+        </div>
+      </div>
+
+      <div class="section-title">桌面系统通知与剪贴板</div>
+      <div class="row">
+        <label class="checkbox-row"><input type="checkbox" id="set-desktop-notify" checked /> 启用桌面系统通知（notify-send）</label>
+        <label class="checkbox-row"><input type="checkbox" id="set-clipboard-auto" /> 自动化签发后自动写入剪贴板（wl-copy / xclip）</label>
+      </div>
+
+      <div class="section-title">本地 / 局域网 Webhook</div>
+      <div class="row">
+        <label class="checkbox-row"><input type="checkbox" id="set-webhook-enabled" /> 启用 Webhook 提醒</label>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <div class="field">
+          <label>Webhook URL（默认仅允许 127.0.0.1 / 局域网）</label>
+          <input type="text" id="set-webhook-url" placeholder="http://127.0.0.1:9000/hook" />
+        </div>
+        <div class="field">
+          <label>自定义 Headers（JSON，可选）</label>
+          <input type="text" id="set-webhook-headers" placeholder="{}" />
+        </div>
+      </div>
+
+      <div class="section-title">本地 / 局域网 SMTP 邮件（默认关闭）</div>
+      <div class="row">
+        <label class="checkbox-row"><input type="checkbox" id="set-smtp-enabled" /> 启用本地/局域网 SMTP 提醒</label>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <div class="field">
+          <label>SMTP 主机（默认仅允许本地/局域网）</label>
+          <input type="text" id="set-smtp-host" placeholder="127.0.0.1" />
+        </div>
+        <div class="field">
+          <label>端口</label>
+          <input type="number" id="set-smtp-port" value="1025" />
+        </div>
+        <div class="field">
+          <label>发件人</label>
+          <input type="text" id="set-smtp-from" placeholder="gh-token@localhost" />
+        </div>
+        <div class="field">
+          <label>收件人</label>
+          <input type="text" id="set-smtp-to" placeholder="user@localhost" />
+        </div>
+      </div>
+
+      <button class="btn btn-primary" id="btn-save-settings">保存设置</button>
+    </div>
+  </section>
+
+  <!-- 运行日志 -->
+  <section id="view-logs" class="view">
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">操作与自动化日志</h2>
+        <button class="btn btn-sm" id="btn-refresh-logs">刷新</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>时间</th><th>事件</th><th>对象</th><th>详情</th></tr>
+        </thead>
+        <tbody id="logs-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const REPO_PERMS = [
+  ["contents", "Contents（代码内容）"],
+  ["metadata", "Metadata（元数据）"],
+  ["pull_requests", "Pull Requests"],
+  ["issues", "Issues"],
+  ["actions", "Actions"],
+  ["workflows", "Workflows"],
+  ["checks", "Checks"],
+  ["statuses", "Commit Statuses"],
+  ["deployments", "Deployments"],
+  ["environments", "Environments"],
+  ["administration", "Administration（仓库管理）"],
+  ["pages", "Pages"],
+  ["packages", "Packages"],
+  ["secrets", "Actions Secrets"],
+  ["variables", "Actions Variables"],
+  ["dependabot_alerts", "Dependabot Alerts"],
+  ["dependabot_secrets", "Dependabot Secrets"],
+  ["secret_scanning_alerts", "Secret Scanning Alerts"],
+  ["security_events", "Security Events"],
+  ["vulnerability_alerts", "Vulnerability Alerts"],
+  ["codespaces", "Codespaces"],
+  ["codespaces_lifecycle_admin", "Codespaces Lifecycle"],
+  ["codespaces_metadata", "Codespaces Metadata"],
+  ["codespaces_secrets", "Codespaces Secrets"],
+  ["artifact_metadata", "Artifact Metadata"],
+  ["attestations", "Attestations"],
+  ["merge_queues", "Merge Queues"],
+  ["repository_custom_properties", "Custom Properties"],
+  ["repository_hooks", "Webhooks"],
+  ["repository_projects", "Projects"],
+  ["single_file", "Single File"]
+];
+
+const ORG_PERMS = [
+  ["members", "Members"],
+  ["organization_administration", "Org Administration"],
+  ["organization_hooks", "Org Webhooks"],
+  ["organization_packages", "Org Packages"],
+  ["organization_projects", "Org Projects"],
+  ["organization_secrets", "Org Secrets"],
+  ["organization_self_hosted_runners", "Self-Hosted Runners"],
+  ["organization_variables", "Org Variables"],
+  ["team_discussions", "Team Discussions"]
+];
+
+let state = { apps: [], templates: [], automations: [], settings: {}, pem_files: [], issued_tokens: [], logs: [] };
+let ghRepos = [];
+let selectedRepos = new Set();
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isErr ? "#f85149" : "#2f81f7";
+  el.style.display = "block";
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 3600);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function buildPermGrid(containerId, list) {
+  const grid = document.getElementById(containerId);
+  grid.innerHTML = "";
+  for (const [key, label] of list) {
+    const div = document.createElement("div");
+    div.className = "perm-item";
+    div.dataset.key = key;
+    div.dataset.label = label.toLowerCase();
+    div.innerHTML = `
+      <span>${label}</span>
+      <select data-perm="${key}">
+        <option value="">不请求</option>
+        <option value="read">read</option>
+        <option value="write">write</option>
+        <option value="admin">admin</option>
+      </select>
+    `;
+    div.querySelector("select").onchange = (e) => {
+      div.classList.toggle("active", Boolean(e.target.value));
+    };
+    grid.appendChild(div);
+  }
+}
+
+function applyPermPreset(kind) {
+  const map = {
+    ro: { contents: "read", metadata: "read" },
+    rw: { contents: "write", metadata: "read", pull_requests: "write" },
+    ci: { contents: "read", actions: "write", checks: "write", statuses: "write", workflows: "write" },
+    clear: {}
+  }[kind] || {};
+  document.querySelectorAll("[data-perm]").forEach(sel => {
+    const val = map[sel.dataset.perm] || "";
+    sel.value = val;
+    sel.closest(".perm-item").classList.toggle("active", Boolean(val));
+  });
+}
+
+function syncFormVisibility() {
+  const expMode = document.getElementById("tpl-expiry-mode").value;
+  document.getElementById("ttl-val-wrap").style.display = expMode === "natural" ? "none" : "flex";
+  document.getElementById("ttl-unit-wrap").style.display = expMode === "natural" ? "none" : "flex";
+  document.getElementById("rotate-wrap").style.display = expMode === "auto_rotate" ? "flex" : "none";
+
+  const repoMode = document.getElementById("tpl-repo-mode").value;
+  document.getElementById("repo-manual-panel").style.display = repoMode === "manual" ? "block" : "none";
+  document.getElementById("repo-regex-panel").style.display = repoMode === "regex" ? "block" : "none";
+  document.getElementById("repo-vis-wrap").style.display = repoMode === "regex" ? "flex" : "none";
+
+  const trig = document.getElementById("auto-trigger-type").value;
+  document.getElementById("auto-interval-val-wrap").style.display = trig === "interval" ? "flex" : "none";
+  document.getElementById("auto-interval-unit-wrap").style.display = trig === "interval" ? "flex" : "none";
+  document.getElementById("auto-time-wrap").style.display = trig !== "interval" ? "flex" : "none";
+  document.getElementById("auto-weekday-wrap").style.display = trig === "weekly" ? "flex" : "none";
+}
+
+function renderRepoChips() {
+  const box = document.getElementById("tpl-repo-chips");
+  box.innerHTML = "";
+  if (!selectedRepos.size) {
+    box.innerHTML = `<span class="badge">未选择仓库</span>`;
+    return;
+  }
+  for (const r of selectedRepos) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.innerHTML = `${r} <button type="button">×</button>`;
+    chip.querySelector("button").onclick = () => {
+      selectedRepos.delete(r);
+      renderRepoChips();
+      renderRepoPicker();
+    };
+    box.appendChild(chip);
+  }
+}
+
+function renderRepoPicker() {
+  const picker = document.getElementById("repo-picker");
+  const filter = (document.getElementById("repo-filter").value || "").toLowerCase();
+  if (!ghRepos.length) {
+    picker.style.display = "none";
+    document.getElementById("repo-filter").style.display = "none";
+    return;
+  }
+  document.getElementById("repo-filter").style.display = "block";
+  picker.style.display = "grid";
+  picker.innerHTML = "";
+  for (const r of ghRepos) {
+    if (filter && !r.name.toLowerCase().includes(filter) && !r.nameWithOwner.toLowerCase().includes(filter)) continue;
+    const lbl = document.createElement("label");
+    lbl.className = "repo-opt";
+    lbl.innerHTML = `<input type="checkbox" ${selectedRepos.has(r.name) ? "checked" : ""} /> <span>${r.name}</span>${r.isPrivate ? '<span class="badge">私</span>' : ''}`;
+    lbl.querySelector("input").onchange = (e) => {
+      if (e.target.checked) selectedRepos.add(r.name);
+      else selectedRepos.delete(r.name);
+      renderRepoChips();
+    };
+    picker.appendChild(lbl);
+  }
+}
+
+function renderSelects() {
+  const appSel = document.getElementById("tpl-app-id");
+  const curApp = appSel.value;
+  appSel.innerHTML = state.apps.length
+    ? state.apps.map(a => `<option value="${a.id}">${a.name} (${a.client_id})</option>`).join("")
+    : `<option value="">请先在 GitHub App 页添加 App</option>`;
+  if (curApp && state.apps.some(a => a.id === curApp)) appSel.value = curApp;
+
+  const tplSel = document.getElementById("auto-tpl-id");
+  const curTpl = tplSel.value;
+  tplSel.innerHTML = state.templates.length
+    ? state.templates.map(t => `<option value="${t.id}">${t.name}</option>`).join("")
+    : `<option value="">请先创建模板</option>`;
+  if (curTpl && state.templates.some(t => t.id === curTpl)) tplSel.value = curTpl;
+}
+
+function renderTemplatesList() {
+  const box = document.getElementById("tpl-list");
+  const cur = document.getElementById("tpl-id").value;
+  if (!state.templates.length) {
+    box.innerHTML = `<div class="empty">暂无模板。</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const t of state.templates) {
+    const modeLabel = t.expiry_mode === "auto_revoke"
+      ? `${t.ttl_value}${t.ttl_unit} 自动销毁`
+      : t.expiry_mode === "auto_rotate"
+      ? `轮换 ${t.ttl_value}${t.ttl_unit}`
+      : "自然 1h 到期";
+    const repoLabel = t.repo_mode === "regex"
+      ? `正则: ${t.repo_include_regex || "*"}`
+      : t.repo_mode === "manual"
+      ? `${(t.repositories || []).length} 个仓库`
+      : "全部仓库";
+    const div = document.createElement("div");
+    div.className = "list-item" + (t.id === cur ? " selected" : "");
+    div.innerHTML = `
+      <div class="list-top">
+        <span class="list-name">${t.name}</span>
+        <button class="btn btn-ok btn-sm" data-gen="${t.id}">签发</button>
+      </div>
+      <div class="list-meta">${repoLabel} · ${Object.keys(t.permissions || {}).length} 项权限 · ${modeLabel}</div>
+    `;
+    div.onclick = (e) => {
+      if (e.target.dataset.gen) { e.stopPropagation(); generateFromTemplate(t.id); return; }
+      fillTemplateForm(t);
+      renderTemplatesList();
+    };
+    box.appendChild(div);
+  }
+}
+
+function renderAutomationsList() {
+  const box = document.getElementById("auto-list");
+  const cur = document.getElementById("auto-id").value;
+  if (!state.automations.length) {
+    box.innerHTML = `<div class="empty">暂无定时任务。</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const j of state.automations) {
+    const tpl = state.templates.find(t => t.id === j.template_id);
+    const sched = j.trigger_type === "interval"
+      ? `每 ${j.interval_value} ${j.interval_unit}`
+      : j.trigger_type === "daily"
+      ? `每日 ${j.time_of_day}`
+      : `每周(${j.weekday}) ${j.time_of_day}`;
+    const div = document.createElement("div");
+    div.className = "list-item" + (j.id === cur ? " selected" : "");
+    div.innerHTML = `
+      <div class="list-top">
+        <span class="list-name">${j.name}</span>
+        <span class="badge ${j.enabled ? 'ok' : ''}">${j.enabled ? '运行中' : '已暂停'}</span>
+      </div>
+      <div class="list-meta">${tpl ? tpl.name : "未绑定模板"} · ${sched} · 下次: ${j.next_run_at || "-"}</div>
+    `;
+    div.onclick = () => { fillAutoForm(j); renderAutomationsList(); };
+    box.appendChild(div);
+  }
+}
+
+function renderAppsList() {
+  const box = document.getElementById("app-list");
+  const cur = document.getElementById("app-id").value;
+  if (!state.apps.length) {
+    box.innerHTML = `<div class="empty">暂无 App。</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const a of state.apps) {
+    const div = document.createElement("div");
+    div.className = "list-item" + (a.id === cur ? " selected" : "");
+    div.innerHTML = `
+      <div class="list-name">${a.name}</div>
+      <div class="list-meta">ID: ${a.client_id} · Inst: ${a.installation_id || "未填"} · ${a.hostname || "api.github.com"}</div>
+    `;
+    div.onclick = () => { fillAppForm(a); renderAppsList(); };
+    box.appendChild(div);
+  }
+}
+
+function renderPemQuickList() {
+  const box = document.getElementById("pem-quick-list");
+  box.innerHTML = state.pem_files.map(p => `<button type="button" class="btn btn-sm" onclick="document.getElementById('app-pem-path').value='${p}'">${p.split('/').pop()}</button>`).join("");
+}
+
+function formatRemaining(isoStr) {
+  if (!isoStr) return "";
+  const diff = Math.floor((new Date(isoStr).getTime() - Date.now()) / 1000);
+  if (diff <= 0) return "已到期";
+  const m = Math.floor(diff / 60), s = diff % 60;
+  return `${m}分${s}秒`;
+}
+
+function renderTokenCardHtml(item) {
+  const badge = item.revoked
+    ? `<span class="badge revoked">已吊销</span>`
+    : item.auto_revoke_at
+    ? `<span class="badge warn">自动吊销倒计时 ${formatRemaining(item.auto_revoke_at)}</span>`
+    : `<span class="badge ok">上游到期 ${item.expires_at}</span>`;
+  return `
+    <div class="token-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div><strong>${item.batch_name || item.template_name}</strong> ${badge} <span class="badge">${item.engine || "gh-token"}</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-sm" onclick="copyText('${item.token}')">复制 Token</button>
+          <button class="btn btn-sm" onclick="copyText('x-access-token:${item.token}')">Git 凭据</button>
+          <button class="btn btn-sm" onclick="copyText('export GH_TOKEN=${item.token}')">export 命令</button>
+          ${item.revoked ? "" : `<button class="btn btn-danger btn-sm" onclick="revokeToken('${item.token}')">立即吊销</button>`}
+        </div>
+      </div>
+      <div class="mono">${item.token}</div>
+      <div class="list-meta">
+        签发: ${item.issued_at || "-"} · 上游过期: ${item.expires_at || "-"}${item.auto_revoke_at ? ` · 本地计划吊销: ${item.auto_revoke_at}` : ""}
+        <br/>仓库: ${(item.repositories && item.repositories.length) ? item.repositories.join(", ") : "全部已授权"} · 权限: ${JSON.stringify(item.permissions || {})}
+      </div>
+    </div>
+  `;
+}
+
+function renderTokensList() {
+  const box = document.getElementById("tokens-list");
+  box.innerHTML = state.issued_tokens.length
+    ? state.issued_tokens.map(renderTokenCardHtml).join("")
+    : `<div class="empty">暂无签发记录。</div>`;
+}
+
+function renderLogs() {
+  const tb = document.getElementById("logs-body");
+  tb.innerHTML = (state.logs || []).map(l => `
+    <tr>
+      <td style="white-space:nowrap;">${l.ts}</td>
+      <td><span class="badge">${l.event}</span></td>
+      <td>${l.target || "-"}</td>
+      <td>${l.detail || ""}</td>
+    </tr>
+  `).join("");
+}
+
+function fillSettings(s) {
+  document.getElementById("set-lan-only").checked = s.lan_only !== false;
+  document.getElementById("set-api-version").value = s.api_version || "2026-03-10";
+  document.getElementById("set-jwt-duration").value = s.jwt_duration_min || 5;
+  document.getElementById("set-desktop-notify").checked = s.desktop_notify !== false;
+  document.getElementById("set-clipboard-auto").checked = Boolean(s.clipboard_auto);
+  document.getElementById("set-webhook-enabled").checked = Boolean(s.webhook_enabled);
+  document.getElementById("set-webhook-url").value = s.webhook_url || "";
+  document.getElementById("set-webhook-headers").value = s.webhook_headers ? JSON.stringify(s.webhook_headers) : "";
+  document.getElementById("set-smtp-enabled").checked = Boolean(s.smtp_enabled);
+  document.getElementById("set-smtp-host").value = s.smtp_host || "127.0.0.1";
+  document.getElementById("set-smtp-port").value = s.smtp_port || 1025;
+  document.getElementById("set-smtp-from").value = s.smtp_from || "";
+  document.getElementById("set-smtp-to").value = s.smtp_to || "";
+}
+
+function fillTemplateForm(t) {
+  document.getElementById("tpl-id").value = t.id || "";
+  document.getElementById("tpl-name").value = t.name || "";
+  document.getElementById("tpl-app-id").value = t.app_id || (state.apps[0]?.id || "");
+  document.getElementById("tpl-desc").value = t.description || "";
+  document.getElementById("tpl-naming-pattern").value = t.naming_pattern || "{template}-{date}-{seq}";
+  document.getElementById("tpl-name-regex").value = t.name_regex || "";
+  document.getElementById("tpl-expiry-mode").value = t.expiry_mode || "natural";
+  document.getElementById("tpl-ttl-value").value = t.ttl_value || 30;
+  document.getElementById("tpl-ttl-unit").value = t.ttl_unit || "minutes";
+  document.getElementById("tpl-rotate-interval").value = t.rotate_interval_min || 45;
+  document.getElementById("tpl-revoke-previous").checked = t.revoke_previous !== false;
+  document.getElementById("tpl-auto-copy").checked = Boolean(t.auto_copy);
+
+  document.getElementById("tpl-repo-mode").value = t.repo_mode || "all";
+  document.getElementById("tpl-repo-visibility").value = t.repo_visibility || "all";
+  document.getElementById("tpl-repo-include-regex").value = t.repo_include_regex || "";
+  document.getElementById("tpl-repo-exclude-regex").value = t.repo_exclude_regex || "";
+  document.getElementById("tpl-exclude-archived").checked = t.exclude_archived !== false;
+  document.getElementById("tpl-exclude-forks").checked = Boolean(t.exclude_forks);
+
+  selectedRepos = new Set(t.repositories || []);
+  renderRepoChips();
+  renderRepoPicker();
+  document.getElementById("regex-preview-box").innerHTML = "";
+
+  const known = new Set([...REPO_PERMS, ...ORG_PERMS].map(x => x[0]));
+  const extra = {};
+  document.querySelectorAll("[data-perm]").forEach(sel => {
+    const val = (t.permissions && t.permissions[sel.dataset.perm]) || "";
+    sel.value = val;
+    sel.closest(".perm-item").classList.toggle("active", Boolean(val));
+  });
+  for (const [k, v] of Object.entries(t.permissions || {})) {
+    if (!known.has(k)) extra[k] = v;
+  }
+  document.getElementById("tpl-extra-perms").value = Object.keys(extra).length ? JSON.stringify(extra) : "";
+
+  const isEdit = Boolean(t.id);
+  document.getElementById("tpl-form-title").textContent = isEdit ? `编辑模板：${t.name}` : "新建模板";
+  document.getElementById("btn-gen-current").style.display = isEdit ? "inline-flex" : "none";
+  document.getElementById("btn-dup-tpl").style.display = isEdit ? "inline-flex" : "none";
+  document.getElementById("btn-del-tpl").style.display = isEdit ? "inline-flex" : "none";
+  syncFormVisibility();
+}
+
+function fillAutoForm(j) {
+  document.getElementById("auto-id").value = j.id || "";
+  document.getElementById("auto-name").value = j.name || "";
+  document.getElementById("auto-tpl-id").value = j.template_id || (state.templates[0]?.id || "");
+  document.getElementById("auto-trigger-type").value = j.trigger_type || "interval";
+  document.getElementById("auto-interval-value").value = j.interval_value || 60;
+  document.getElementById("auto-interval-unit").value = j.interval_unit || "minutes";
+  document.getElementById("auto-time").value = j.time_of_day || "09:00";
+  document.getElementById("auto-weekday").value = String(j.weekday ?? 0);
+  document.getElementById("auto-enabled").checked = j.enabled !== false;
+  document.getElementById("auto-notify").checked = j.notify !== false;
+  const isEdit = Boolean(j.id);
+  document.getElementById("auto-form-title").textContent = isEdit ? `编辑任务：${j.name}` : "新建定时任务";
+  document.getElementById("btn-run-auto").style.display = isEdit ? "inline-flex" : "none";
+  document.getElementById("btn-del-auto").style.display = isEdit ? "inline-flex" : "none";
+  syncFormVisibility();
+}
+
+function fillAppForm(a) {
+  document.getElementById("app-id").value = a.id || "";
+  document.getElementById("app-name").value = a.name || "";
+  document.getElementById("app-client-id").value = a.client_id || "";
+  document.getElementById("app-hostname").value = a.hostname || "api.github.com";
+  document.getElementById("app-inst-id").value = a.installation_id || "";
+  document.getElementById("app-pem-path").value = a.pem_path || (state.pem_files[0] || "~/.config/gh-app/private-key.pem");
+  document.getElementById("app-form-title").textContent = a.id ? `编辑 App：${a.name}` : "新建 GitHub App";
+  document.getElementById("btn-del-app").style.display = a.id ? "inline-flex" : "none";
+  document.getElementById("inst-detect-result").innerHTML = "";
+}
+
+async function copyText(txt) {
+  try { await navigator.clipboard.writeText(txt); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+  }
+  toast("已复制到剪贴板");
+}
+
+async function refreshState() {
+  state = await api("/api/state");
+  renderSelects();
+  renderPemQuickList();
+  renderTemplatesList();
+  renderAutomationsList();
+  renderAppsList();
+  renderTokensList();
+  renderLogs();
+  fillSettings(state.settings || {});
+}
+
+async function generateFromTemplate(id) {
+  try {
+    const res = await api(`/api/templates/${id}/generate`, { method: "POST" });
+    await refreshState();
+    const box = document.getElementById("latest-token-box");
+    box.style.display = "block";
+    box.innerHTML = renderTokenCardHtml(res);
+    toast(`签发成功：${res.batch_name}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function revokeToken(token) {
+  try {
+    await api("/api/tokens/revoke", { method: "POST", body: JSON.stringify({ token }) });
+    await refreshState();
+    toast("已吊销");
+  } catch (e) { toast(e.message, true); }
+}
+
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("view-" + btn.dataset.tab).classList.add("active");
+  };
+});
+
+["tpl-expiry-mode", "tpl-repo-mode", "auto-trigger-type"].forEach(id => {
+  document.getElementById(id).onchange = syncFormVisibility;
+});
+
+document.getElementById("perm-search").oninput = (e) => {
+  const q = e.target.value.trim().toLowerCase();
+  document.querySelectorAll(".perm-item").forEach(el => {
+    el.style.display = (!q || el.dataset.key.includes(q) || el.dataset.label.includes(q)) ? "flex" : "none";
+  });
+};
+
+document.getElementById("btn-new-tpl").onclick = () => { fillTemplateForm({}); renderTemplatesList(); };
+document.getElementById("btn-reset-tpl").onclick = () => { fillTemplateForm({}); renderTemplatesList(); };
+document.getElementById("btn-new-auto").onclick = () => { fillAutoForm({}); renderAutomationsList(); };
+document.getElementById("btn-new-app").onclick = () => { fillAppForm({}); renderAppsList(); };
+
+document.getElementById("btn-add-repo").onclick = () => {
+  const inp = document.getElementById("repo-manual-input");
+  inp.value.trim().split(/[\s,]+/).forEach(x => { if (x) selectedRepos.add(x.split("/").pop()); });
+  inp.value = "";
+  renderRepoChips();
+  renderRepoPicker();
+};
+document.getElementById("repo-manual-input").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); document.getElementById("btn-add-repo").click(); } };
+document.getElementById("repo-filter").oninput = renderRepoPicker;
+
+document.getElementById("btn-load-repos").onclick = async () => {
+  try {
+    ghRepos = await api("/api/repos");
+    renderRepoPicker();
+    toast(`已拉取 ${ghRepos.length} 个仓库`);
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-preview-regex").onclick = async () => {
+  try {
+    const res = await api("/api/repos/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        include_regex: document.getElementById("tpl-repo-include-regex").value.trim(),
+        exclude_regex: document.getElementById("tpl-repo-exclude-regex").value.trim(),
+        visibility: document.getElementById("tpl-repo-visibility").value,
+        exclude_archived: document.getElementById("tpl-exclude-archived").checked,
+        exclude_forks: document.getElementById("tpl-exclude-forks").checked
+      })
+    });
+    const box = document.getElementById("regex-preview-box");
+    box.innerHTML = res.matches.length
+      ? res.matches.map(r => `<span class="chip">${r}</span>`).join("")
+      : `<span class="badge">无匹配仓库</span>`;
+    toast(`匹配到 ${res.matches.length} 个仓库`);
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-save-tpl").onclick = async () => {
+  try {
+    const id = document.getElementById("tpl-id").value;
+    const permissions = {};
+    document.querySelectorAll("[data-perm]").forEach(sel => { if (sel.value) permissions[sel.dataset.perm] = sel.value; });
+    const extraRaw = document.getElementById("tpl-extra-perms").value.trim();
+    if (extraRaw) Object.assign(permissions, JSON.parse(extraRaw));
+    const payload = {
+      name: document.getElementById("tpl-name").value.trim(),
+      app_id: document.getElementById("tpl-app-id").value,
+      description: document.getElementById("tpl-desc").value.trim(),
+      naming_pattern: document.getElementById("tpl-naming-pattern").value.trim() || "{template}-{date}-{seq}",
+      name_regex: document.getElementById("tpl-name-regex").value.trim(),
+      expiry_mode: document.getElementById("tpl-expiry-mode").value,
+      ttl_value: Number(document.getElementById("tpl-ttl-value").value || 30),
+      ttl_unit: document.getElementById("tpl-ttl-unit").value,
+      rotate_interval_min: Number(document.getElementById("tpl-rotate-interval").value || 45),
+      revoke_previous: document.getElementById("tpl-revoke-previous").checked,
+      auto_copy: document.getElementById("tpl-auto-copy").checked,
+      repo_mode: document.getElementById("tpl-repo-mode").value,
+      repo_visibility: document.getElementById("tpl-repo-visibility").value,
+      repo_include_regex: document.getElementById("tpl-repo-include-regex").value.trim(),
+      repo_exclude_regex: document.getElementById("tpl-repo-exclude-regex").value.trim(),
+      exclude_archived: document.getElementById("tpl-exclude-archived").checked,
+      exclude_forks: document.getElementById("tpl-exclude-forks").checked,
+      repositories: Array.from(selectedRepos),
+      permissions
+    };
+    const saved = id
+      ? await api(`/api/templates/${id}`, { method: "PUT", body: JSON.stringify(payload) })
+      : await api("/api/templates", { method: "POST", body: JSON.stringify(payload) });
+    await refreshState();
+    fillTemplateForm(saved);
+    renderTemplatesList();
+    toast("模板已保存");
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-dup-tpl").onclick = () => {
+  document.getElementById("tpl-id").value = "";
+  document.getElementById("tpl-name").value += "-copy";
+  document.getElementById("tpl-form-title").textContent = "新建模板（复制）";
+  document.getElementById("btn-gen-current").style.display = "none";
+  document.getElementById("btn-dup-tpl").style.display = "none";
+  document.getElementById("btn-del-tpl").style.display = "none";
+};
+
+document.getElementById("btn-del-tpl").onclick = async () => {
+  const id = document.getElementById("tpl-id").value;
+  if (!id) return;
+  await api(`/api/templates/${id}`, { method: "DELETE" });
+  fillTemplateForm({});
+  await refreshState();
+  toast("模板已删除");
+};
+
+document.getElementById("btn-gen-current").onclick = () => {
+  const id = document.getElementById("tpl-id").value;
+  if (id) generateFromTemplate(id);
+};
+
+document.getElementById("btn-export-cfg").onclick = () => {
+  const blob = new Blob([JSON.stringify({ templates: state.templates, automations: state.automations }, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "gh-token-templates.json";
+  a.click();
+};
+
+document.getElementById("btn-save-auto").onclick = async () => {
+  try {
+    const id = document.getElementById("auto-id").value;
+    const payload = {
+      name: document.getElementById("auto-name").value.trim(),
+      template_id: document.getElementById("auto-tpl-id").value,
+      trigger_type: document.getElementById("auto-trigger-type").value,
+      interval_value: Number(document.getElementById("auto-interval-value").value || 60),
+      interval_unit: document.getElementById("auto-interval-unit").value,
+      time_of_day: document.getElementById("auto-time").value || "09:00",
+      weekday: Number(document.getElementById("auto-weekday").value || 0),
+      enabled: document.getElementById("auto-enabled").checked,
+      notify: document.getElementById("auto-notify").checked
+    };
+    const saved = id
+      ? await api(`/api/automations/${id}`, { method: "PUT", body: JSON.stringify(payload) })
+      : await api("/api/automations", { method: "POST", body: JSON.stringify(payload) });
+    await refreshState();
+    fillAutoForm(saved);
+    renderAutomationsList();
+    toast("自动化任务已保存");
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-run-auto").onclick = async () => {
+  const id = document.getElementById("auto-id").value;
+  if (!id) return;
+  try {
+    await api(`/api/automations/${id}/run`, { method: "POST" });
+    await refreshState();
+    toast("任务已执行");
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-del-auto").onclick = async () => {
+  const id = document.getElementById("auto-id").value;
+  if (!id) return;
+  await api(`/api/automations/${id}`, { method: "DELETE" });
+  fillAutoForm({});
+  await refreshState();
+  toast("任务已删除");
+};
+
+document.getElementById("pem-upload-input").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    const res = await api("/api/pem/upload", { method: "POST", body: JSON.stringify({ filename: file.name, content: await file.text() }) });
+    document.getElementById("app-pem-path").value = res.path;
+    await refreshState();
+    toast(`已保存私钥：${res.path}`);
+  } catch (err) { toast(err.message, true); }
+  e.target.value = "";
+};
+
+document.getElementById("btn-detect-inst").onclick = async () => {
+  try {
+    const list = await api("/api/installations/detect", {
+      method: "POST",
+      body: JSON.stringify({
+        client_id: document.getElementById("app-client-id").value.trim(),
+        pem_path: document.getElementById("app-pem-path").value.trim(),
+        hostname: document.getElementById("app-hostname").value.trim() || "api.github.com"
+      })
+    });
+    const box = document.getElementById("inst-detect-result");
+    if (!list.length) { box.innerHTML = `<div class="empty">未查询到安装记录。</div>`; return; }
+    box.innerHTML = list.map(i => `<button type="button" class="btn btn-sm" style="margin:0 6px 6px 0;" onclick="document.getElementById('app-inst-id').value='${i.id}'">${i.account} (ID: ${i.id})</button>`).join("");
+    if (list.length === 1) document.getElementById("app-inst-id").value = list[0].id;
+    toast(`找到 ${list.length} 条安装记录`);
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-save-app").onclick = async () => {
+  try {
+    const id = document.getElementById("app-id").value;
+    const payload = {
+      name: document.getElementById("app-name").value.trim(),
+      client_id: document.getElementById("app-client-id").value.trim(),
+      hostname: document.getElementById("app-hostname").value.trim() || "api.github.com",
+      installation_id: document.getElementById("app-inst-id").value.trim(),
+      pem_path: document.getElementById("app-pem-path").value.trim()
+    };
+    const saved = id
+      ? await api(`/api/apps/${id}`, { method: "PUT", body: JSON.stringify(payload) })
+      : await api("/api/apps", { method: "POST", body: JSON.stringify(payload) });
+    await refreshState();
+    fillAppForm(saved);
+    renderAppsList();
+    toast("App 已保存");
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-del-app").onclick = async () => {
+  const id = document.getElementById("app-id").value;
+  if (!id) return;
+  await api(`/api/apps/${id}`, { method: "DELETE" });
+  fillAppForm({});
+  await refreshState();
+  toast("App 已删除");
+};
+
+document.getElementById("btn-manual-revoke").onclick = async () => {
+  const inp = document.getElementById("manual-revoke-token");
+  if (!inp.value.trim()) return;
+  await revokeToken(inp.value.trim());
+  inp.value = "";
+};
+
+document.getElementById("btn-revoke-all").onclick = async () => {
+  try {
+    const res = await api("/api/tokens/revoke-all", { method: "POST" });
+    await refreshState();
+    toast(`已吊销 ${res.revoked} 枚 Token`);
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-save-settings").onclick = async () => {
+  try {
+    const hdrRaw = document.getElementById("set-webhook-headers").value.trim();
+    const payload = {
+      lan_only: document.getElementById("set-lan-only").checked,
+      api_version: document.getElementById("set-api-version").value.trim() || "2026-03-10",
+      jwt_duration_min: Number(document.getElementById("set-jwt-duration").value || 5),
+      desktop_notify: document.getElementById("set-desktop-notify").checked,
+      clipboard_auto: document.getElementById("set-clipboard-auto").checked,
+      webhook_enabled: document.getElementById("set-webhook-enabled").checked,
+      webhook_url: document.getElementById("set-webhook-url").value.trim(),
+      webhook_headers: hdrRaw ? JSON.parse(hdrRaw) : {},
+      smtp_enabled: document.getElementById("set-smtp-enabled").checked,
+      smtp_host: document.getElementById("set-smtp-host").value.trim(),
+      smtp_port: Number(document.getElementById("set-smtp-port").value || 1025),
+      smtp_from: document.getElementById("set-smtp-from").value.trim(),
+      smtp_to: document.getElementById("set-smtp-to").value.trim()
+    };
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    await refreshState();
+    toast("设置已保存");
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-test-notify").onclick = async () => {
+  try {
+    const res = await api("/api/notify/test", { method: "POST" });
+    await refreshState();
+    toast("测试通知已触发：" + (res.results || []).join(" / "));
+  } catch (e) { toast(e.message, true); }
+};
+
+document.getElementById("btn-refresh-logs").onclick = refreshState;
+
+buildPermGrid("perm-grid-repo", REPO_PERMS);
+buildPermGrid("perm-grid-org", ORG_PERMS);
+refreshState().then(() => {
+  fillTemplateForm(state.templates[0] || {});
+  fillAutoForm(state.automations[0] || {});
+  fillAppForm(state.apps[0] || {});
+  renderTemplatesList();
+  renderAutomationsList();
+  renderAppsList();
+});
+setInterval(() => {
+  if (document.getElementById("view-tokens").classList.contains("active")) renderTokensList();
+}, 1000);
+</script>
+</body>
+</html>
