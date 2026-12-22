@@ -271,8 +271,25 @@ export function App() {
   }, []);
 
   const loadState = useCallback(async () => {
-    const data = await apiFetch<StudioState>("/api/state");
-    setState(data);
+    const data = await apiFetch<Record<string, any>>("/api/state");
+    const tokensRaw = Array.isArray(data?.issued_tokens)
+      ? data.issued_tokens
+      : Array.isArray(data?.tokens)
+      ? data.tokens
+      : [];
+    const auditRaw = Array.isArray(data?.logs)
+      ? data.logs
+      : Array.isArray(data?.audit)
+      ? data.audit
+      : [];
+    setState({
+      apps: Array.isArray(data?.apps) ? data.apps : [],
+      templates: Array.isArray(data?.templates) ? data.templates : [],
+      automations: Array.isArray(data?.automations) ? data.automations : [],
+      tokens: tokensRaw,
+      audit: auditRaw,
+      settings: { ...EMPTY_STATE.settings, ...(data?.settings && typeof data.settings === "object" ? data.settings : {}) },
+    });
   }, []);
 
   useEffect(() => {
@@ -359,7 +376,7 @@ export function App() {
   const handleDetectInstallations = async () => {
     setBusy(true);
     try {
-      const data = await apiFetch<{ installations: Array<{ id: string; account: string; repository_selection: string }> }>(
+      const data = await apiFetch<Array<{ id: string; account: string; repository_selection: string }>>(
         "/api/installations/detect",
         {
           method: "POST",
@@ -371,11 +388,12 @@ export function App() {
           }),
         }
       );
-      setDetectedInstalls(data.installations);
-      if (data.installations.length === 1) {
-        setAppInstallId(data.installations[0].id);
+      const list = Array.isArray(data) ? data : [];
+      setDetectedInstalls(list);
+      if (list.length === 1) {
+        setAppInstallId(list[0].id);
       }
-      flash("success", t.msgDetectedInstalls(data.installations.length));
+      flash("success", t.msgDetectedInstalls(list.length));
     } catch (e: any) {
       flash("critical", e.message);
     } finally {
@@ -419,11 +437,11 @@ export function App() {
     }
     try {
       const [reposRes, permsRes] = await Promise.all([
-        apiFetch<{ repositories: RepoItem[] }>(`/api/repos?app_id=${encodeURIComponent(appId)}`),
+        apiFetch<RepoItem[]>(`/api/repos?app_id=${encodeURIComponent(appId)}`),
         apiFetch<{ permissions: Record<string, GrantedLevel> }>(`/api/apps/${encodeURIComponent(appId)}/permissions`),
       ]);
-      setRepoList(reposRes.repositories || []);
-      setAppGrantedPerms(permsRes.permissions || null);
+      setRepoList(Array.isArray(reposRes) ? reposRes : []);
+      setAppGrantedPerms(permsRes?.permissions || null);
     } catch {
       setRepoList([]);
       setAppGrantedPerms(null);
@@ -526,15 +544,15 @@ export function App() {
   const handleGenerateToken = async (tplId: string) => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ record: IssuedTokenRecord }>(`/api/templates/${tplId}/generate`, { method: "POST" });
+      const rec = await apiFetch<IssuedTokenRecord>(`/api/templates/${tplId}/generate`, { method: "POST" });
       await loadState();
       setTab("tokens");
       flash(
         "success",
         t.msgTokenIssued(
-          res.record.batch_name,
-          formatLocalDateTime(res.record.expires_at, locale),
-          res.record.clamped_count
+          rec.batch_name,
+          formatLocalDateTime(rec.expires_at, locale),
+          rec.clamped_count
         )
       );
     } catch (e: any) {
@@ -549,13 +567,14 @@ export function App() {
     setBusy(true);
     try {
       const res = await apiFetch<{
-        results: Array<{ id: string; ok: boolean; error?: string }>;
+        results: IssuedTokenRecord[];
+        errors: Array<{ id: string; error: string }>;
       }>("/api/templates/batch-generate", {
         method: "POST",
         body: JSON.stringify({ ids: selectedTplIds }),
       });
-      const ok = res.results.filter((r) => r.ok).length;
-      const failList = res.results.filter((r) => !r.ok);
+      const ok = Array.isArray(res?.results) ? res.results.length : 0;
+      const failList = Array.isArray(res?.errors) ? res.errors : [];
       await loadState();
       setTab("tokens");
       flash("success", t.msgBatchGen(ok, failList.length, failList[0]?.error));
@@ -569,9 +588,9 @@ export function App() {
   const handleDuplicateTemplate = async (id: string) => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ template: TokenTemplate }>(`/api/templates/${id}/duplicate`, { method: "POST" });
+      const copy = await apiFetch<TokenTemplate>(`/api/templates/${id}/duplicate`, { method: "POST" });
       await loadState();
-      flash("success", t.msgTplCopied(res.template.name));
+      flash("success", t.msgTplCopied(copy.name));
     } catch (e: any) {
       flash("critical", e.message);
     } finally {
@@ -650,7 +669,7 @@ export function App() {
     if (!editingTpl?.app_id) return;
     setBusy(true);
     try {
-      const res = await apiFetch<{ matched: string[] }>("/api/repos/preview", {
+      const res = await apiFetch<{ matches: string[] }>("/api/repos/preview", {
         method: "POST",
         body: JSON.stringify({
           app_id: editingTpl.app_id,
@@ -663,7 +682,7 @@ export function App() {
           repositories: editingTpl.repositories,
         }),
       });
-      setRepoPreview(res.matched);
+      setRepoPreview(Array.isArray(res?.matches) ? res.matches : []);
     } catch (e: any) {
       flash("critical", e.message);
     } finally {
@@ -742,7 +761,8 @@ export function App() {
     let active = 0;
     let expired = 0;
     let revoked = 0;
-    for (const tok of state.tokens) {
+    const list = Array.isArray(state.tokens) ? state.tokens : [];
+    for (const tok of list) {
       if (tok.revoked) revoked++;
       else if (Date.parse(tok.expires_at) <= nowMs) expired++;
       else active++;
@@ -784,10 +804,10 @@ export function App() {
   const handlePruneTokens = async () => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ pruned: number }>("/api/tokens/prune", { method: "POST" });
+      const res = await apiFetch<{ removed: number }>("/api/tokens/prune", { method: "POST" });
       setSelectedTokenIds([]);
       await loadState();
-      flash("success", t.msgPruned(res.pruned));
+      flash("success", t.msgPruned(res.removed ?? 0));
     } catch (e: any) {
       flash("critical", e.message);
     } finally {
@@ -867,9 +887,9 @@ export function App() {
   const handleRunJob = async (job: AutomationJob) => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ record: IssuedTokenRecord }>(`/api/automations/${job.id}/run`, { method: "POST" });
+      const rec = await apiFetch<IssuedTokenRecord>(`/api/automations/${job.id}/run`, { method: "POST" });
       await loadState();
-      flash("success", t.msgJobRan(job.name, res.record.batch_name));
+      flash("success", t.msgJobRan(job.name, rec.batch_name));
     } catch (e: any) {
       flash("critical", e.message);
     } finally {
@@ -880,11 +900,14 @@ export function App() {
   const handleRunAllJobs = async () => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ results: Array<{ ok: boolean; error?: string }> }>("/api/automations/run-all", {
+      const res = await apiFetch<{
+        results: IssuedTokenRecord[];
+        errors: Array<{ job: string; error: string }>;
+      }>("/api/automations/run-all", {
         method: "POST",
       });
-      const ok = res.results.filter((r) => r.ok).length;
-      const failList = res.results.filter((r) => !r.ok);
+      const ok = Array.isArray(res?.results) ? res.results.length : 0;
+      const failList = Array.isArray(res?.errors) ? res.errors : [];
       await loadState();
       flash("success", t.msgRunAll(ok, failList.length, failList[0]?.error));
     } catch (e: any) {
