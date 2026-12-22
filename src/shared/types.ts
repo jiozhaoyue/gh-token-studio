@@ -41,10 +41,10 @@ export const GITHUB_PERMISSIONS: PermissionDef[] = [
   { key: "dependabot_secrets", label: "Dependabot secrets", group: "repository", levels: ["read", "write"], desc: "Manage Dependabot secrets." },
   { key: "secret_scanning_alerts", label: "Secret scanning alerts", group: "repository", levels: ["read", "write"], desc: "Read and write secret scanning alerts." },
   { key: "security_events", label: "Code scanning alerts", group: "repository", levels: ["read", "write"], desc: "Read and write code scanning alerts." },
-  { key: "vulnerability_alerts", label: "Vulnerability alerts", group: "repository", levels: ["read"], desc: "Receive security advisories." },
+  { key: "vulnerability_alerts", label: "Vulnerability alerts", group: "repository", levels: ["read", "write"], desc: "Receive security advisories." },
   { key: "codespaces", label: "Codespaces", group: "repository", levels: ["read", "write"], desc: "Ability to create, run and manage codespaces." },
   { key: "codespaces_lifecycle_admin", label: "Codespaces lifecycle admin", group: "repository", levels: ["read", "write"], desc: "Manage codespaces lifecycle." },
-  { key: "codespaces_metadata", label: "Codespaces metadata", group: "repository", levels: ["read"], desc: "Read codespaces metadata." },
+  { key: "codespaces_metadata", label: "Codespaces metadata", group: "repository", levels: ["read", "write"], desc: "Read codespaces metadata." },
   { key: "codespaces_secrets", label: "Codespaces secrets", group: "repository", levels: ["read", "write"], desc: "Manage codespaces secrets." },
   { key: "artifact_metadata", label: "Artifact metadata", group: "repository", levels: ["read", "write"], desc: "Read and write artifact metadata." },
   { key: "attestations", label: "Attestations", group: "repository", levels: ["read", "write"], desc: "Generate and read artifact attestations." },
@@ -74,6 +74,11 @@ export const PERM_MAX_MAP: Record<string, GrantedLevel> = Object.fromEntries(
   })
 );
 
+export type ExpiryMode = "proxy_lease" | "natural" | "auto_revoke";
+export type ExpiryTarget = "duration" | "calendar";
+export type TtlUnit = "seconds" | "minutes" | "hours" | "days";
+export type TokenKind = "proxy" | "native";
+
 export interface AppConfig {
   id: string;
   name: string;
@@ -91,10 +96,11 @@ export interface TokenTemplate {
   description: string;
   naming_pattern: string;
   name_regex: string;
-  expiry_mode: "natural" | "auto_revoke" | "auto_rotate";
+  expiry_mode: ExpiryMode;
+  expiry_target: ExpiryTarget;
   ttl_value: number;
-  ttl_unit: "seconds" | "minutes" | "hours";
-  rotate_interval_min: number;
+  ttl_unit: TtlUnit;
+  expires_on: string;
   revoke_previous: boolean;
   repo_mode: "all" | "manual" | "regex";
   repo_visibility: "all" | "private" | "public";
@@ -110,10 +116,12 @@ export interface AutomationJob {
   id: string;
   name: string;
   template_id: string;
-  trigger_type: "interval" | "daily" | "weekly";
+  trigger_type: "interval" | "daily" | "weekly" | "once";
   interval_value: number;
   interval_unit: "minutes" | "hours" | "days";
   time_of_day: string;
+  timezone_offset_min: number;
+  run_date: string;
   weekday: number;
   enabled: boolean;
   notify: boolean;
@@ -123,6 +131,7 @@ export interface AutomationJob {
 
 export interface IssuedTokenRecord {
   id: string;
+  token_kind: TokenKind;
   template_id: string;
   template_name: string;
   batch_name: string;
@@ -131,8 +140,8 @@ export interface IssuedTokenRecord {
   issued_at: string;
   expires_at: string;
   auto_revoke_at: string | null;
-  rotate_until_ts: number | null;
-  next_rotate_ts: number | null;
+  upstream_token?: string;
+  upstream_expires_at?: string;
   permissions: Record<string, string>;
   clamped_count?: number;
   repositories: string[];

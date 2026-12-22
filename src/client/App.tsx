@@ -29,6 +29,7 @@ import {
   ClockIcon,
   CopyIcon,
   DownloadIcon,
+  DuplicateIcon,
   GearIcon,
   KeyIcon,
   LockIcon,
@@ -42,7 +43,6 @@ import {
   SignOutIcon,
   SunIcon,
   SyncIcon,
-  DuplicateIcon,
   TrashIcon,
   UploadIcon,
   WorkflowIcon,
@@ -55,778 +55,995 @@ import {
   type AppConfig,
   type AuditLog,
   type AutomationJob,
+  type ExpiryMode,
+  type ExpiryTarget,
   type GlobalSettings,
   type GrantedLevel,
   type IssuedTokenRecord,
   type PermissionLevel,
   type RepoItem,
   type TokenTemplate,
+  type TtlUnit,
   type UserInfo,
 } from "../shared/types";
-import { MESSAGES, PERM_LABELS_ZH, detectInitialLocale, persistLocale, type Locale } from "./i18n";
+import {
+  MESSAGES,
+  PERM_DESC_ZH,
+  PERM_LABELS_ZH,
+  detectInitialLocale,
+  formatAuditEvent,
+  formatGroup,
+  formatLevel,
+  formatLocalDateTime,
+  formatRemaining,
+  formatTrigger,
+  formatUnit,
+  persistLocale,
+  type Locale,
+} from "./i18n";
 
-type NavKey = "templates" | "tokens" | "automations" | "apps" | "settings";
+type Tab = "templates" | "tokens" | "automations" | "apps" | "settings";
+type ThemeChoice = "day" | "night" | "auto";
 
 interface StudioState {
-  user?: UserInfo;
   apps: AppConfig[];
   templates: TokenTemplate[];
   automations: AutomationJob[];
-  issued_tokens: IssuedTokenRecord[];
-  logs: AuditLog[];
+  tokens: IssuedTokenRecord[];
   settings: GlobalSettings;
+  audit: AuditLog[];
 }
 
-const EMPTY_TEMPLATE = (defaultAppId = ""): Omit<TokenTemplate, "id"> => ({
-  name: "",
-  app_id: defaultAppId,
-  description: "",
-  naming_pattern: "{template}-{date}-{seq}",
-  name_regex: "",
-  expiry_mode: "natural",
-  ttl_value: 30,
-  ttl_unit: "minutes",
-  rotate_interval_min: 45,
-  revoke_previous: true,
-  repo_mode: "all",
-  repo_visibility: "all",
-  repo_include_regex: "",
-  repo_exclude_regex: "",
-  exclude_archived: true,
-  exclude_forks: false,
-  repositories: [],
-  permissions: { contents: "read", metadata: "read" },
-});
-
-const EMPTY_APP = {
-  id: "",
-  name: "",
-  client_id: "",
-  installation_id: "",
-  hostname: "api.github.com",
-  pem_content: "",
+const EMPTY_STATE: StudioState = {
+  apps: [],
+  templates: [],
+  automations: [],
+  tokens: [],
+  settings: {
+    api_version: "2026-03-10",
+    jwt_duration_min: 9,
+    webhook_enabled: false,
+    webhook_url: "",
+    webhook_headers: {},
+  },
+  audit: [],
 };
 
-const EMPTY_JOB = (defaultTplId = ""): Omit<AutomationJob, "id" | "last_run_at" | "next_run_at"> => ({
-  name: "",
-  template_id: defaultTplId,
-  trigger_type: "interval",
-  interval_value: 60,
-  interval_unit: "minutes",
-  time_of_day: "09:00",
-  weekday: 0,
-  enabled: true,
-  notify: true,
-});
-
-const cardStyle: React.CSSProperties = {
+const CARD_STYLE: React.CSSProperties = {
   border: "1px solid var(--borderColor-default)",
-  borderRadius: "var(--borderRadius-medium)",
+  borderRadius: 8,
   backgroundColor: "var(--bgColor-default)",
-  overflow: "hidden",
+  padding: 16,
 };
 
-const cardHeaderStyle: React.CSSProperties = {
-  padding: "12px 16px",
+const SUBCARD_STYLE: React.CSSProperties = {
+  border: "1px solid var(--borderColor-muted)",
+  borderRadius: 6,
   backgroundColor: "var(--bgColor-muted)",
-  borderBottom: "1px solid var(--borderColor-default)",
+  padding: 12,
 };
 
-const rowStyle: React.CSSProperties = {
-  padding: "12px 16px",
-  borderBottom: "1px solid var(--borderColor-muted)",
+const GUIDE_TEXT_STYLE: React.CSSProperties = {
+  fontSize: 13,
+  lineHeight: 1.55,
+  color: "var(--fgColor-muted)",
+  fontWeight: 400,
+  margin: 0,
 };
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+const NATIVE_INPUT_STYLE: React.CSSProperties = {
+  height: 32,
+  padding: "4px 10px",
+  borderRadius: 6,
+  border: "1px solid var(--borderColor-default)",
+  backgroundColor: "var(--bgColor-default)",
+  color: "var(--fgColor-default)",
+  fontSize: 14,
+  fontFamily: "inherit",
+  lineHeight: "20px",
+};
+
+function GuideText({ children, style }: { children: React.ReactNode; style?: React.CSSProperties }) {
+  return <p style={{ ...GUIDE_TEXT_STYLE, ...style }}>{children}</p>;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function toLocalDateStr(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function toLocalTimeStr(d: Date): string {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function defaultFutureCalendar(daysAhead = 2): { date: string; time: string } {
+  const d = new Date(Date.now() + daysAhead * 86400_000);
+  return { date: toLocalDateStr(d), time: toLocalTimeStr(d) };
+}
+
+function parseIsoToLocalParts(iso: string): { date: string; time: string } {
+  if (!iso) return defaultFutureCalendar(2);
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return defaultFutureCalendar(2);
+  return { date: toLocalDateStr(d), time: toLocalTimeStr(d) };
+}
+
+function combineLocalDateTimeToIso(dateStr: string, timeStr: string): string {
+  if (!dateStr) return "";
+  const [y, m, day] = dateStr.split("-").map(Number);
+  const [hh, mm] = (timeStr || "23:59").split(":").map(Number);
+  if (!y || !m || !day) return "";
+  const d = new Date(y, m - 1, day, Number.isFinite(hh) ? hh : 23, Number.isFinite(mm) ? mm : 59, 0, 0);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toISOString();
+}
+
+function newBlankTemplate(defaultAppId: string): TokenTemplate {
+  const fut = defaultFutureCalendar(2);
+  return {
+    id: "",
+    name: "",
+    app_id: defaultAppId,
+    description: "",
+    naming_pattern: "{template}-{date}-{seq}",
+    name_regex: "",
+    expiry_mode: "proxy_lease",
+    expiry_target: "duration",
+    ttl_value: 48,
+    ttl_unit: "hours",
+    expires_on: combineLocalDateTimeToIso(fut.date, fut.time),
+    revoke_previous: false,
+    repo_mode: "all",
+    repo_visibility: "all",
+    repo_include_regex: "",
+    repo_exclude_regex: "",
+    exclude_archived: false,
+    exclude_forks: false,
+    repositories: [],
+    permissions: { contents: "write", metadata: "read" },
+  };
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
   });
   const text = await res.text();
-  let data: unknown = {};
+  let data: any = null;
   try {
-    data = text ? JSON.parse(text) : {};
+    data = text ? JSON.parse(text) : null;
   } catch {
     data = { error: text };
   }
   if (!res.ok) {
-    const errObj = data as { error?: string };
-    throw new Error(errObj.error || `HTTP ${res.status}`);
+    throw new Error(data?.error || `HTTP ${res.status}`);
   }
   return data as T;
 }
 
-export default function App() {
-  const { colorMode, setColorMode } = useTheme();
+export function App() {
+  const { setColorMode } = useTheme();
   const [locale, setLocale] = useState<Locale>(() => detectInitialLocale());
   const t = MESSAGES[locale];
-  const switchLocale = (next: Locale) => {
+
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => {
+    const saved = localStorage.getItem("ghts_theme");
+    return saved === "day" || saved === "night" || saved === "auto" ? saved : "auto";
+  });
+
+  useEffect(() => {
+    setColorMode(themeChoice);
+    localStorage.setItem("ghts_theme", themeChoice);
+  }, [themeChoice, setColorMode]);
+
+  useEffect(() => {
+    document.title = t.appTitle;
+    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+  }, [locale, t.appTitle]);
+
+  const toggleLocale = (next: Locale) => {
     setLocale(next);
     persistLocale(next);
   };
+
   const [authLoading, setAuthLoading] = useState(true);
-  const [authRedirecting, setAuthRedirecting] = useState(false);
   const [user, setUser] = useState<UserInfo | null>(null);
-  const [nav, setNav] = useState<NavKey>("templates");
-  const [state, setState] = useState<StudioState>({
-    apps: [],
-    templates: [],
-    automations: [],
-    issued_tokens: [],
-    logs: [],
-    settings: {
-      api_version: "2026-03-10",
-      jwt_duration_min: 5,
-      webhook_enabled: false,
-      webhook_url: "",
-      webhook_headers: {},
-    },
-  });
-  const [repos, setRepos] = useState<RepoItem[]>([]);
-  const [reposLoaded, setReposLoaded] = useState(false);
+  const [redirectingLogin, setRedirectingLogin] = useState(false);
+
+  const [state, setState] = useState<StudioState>(EMPTY_STATE);
+  const [tab, setTab] = useState<Tab>("templates");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ variant: "success" | "critical" | "info"; text: string } | null>(null);
-  const [copiedId, setCopiedId] = useState<string>("");
+  const [notice, setNotice] = useState<{ kind: "success" | "critical" | "info"; text: string } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Multi-select states
-  const [selectedTplIds, setSelectedTplIds] = useState<Set<string>>(new Set());
-  const [selectedTokenIds, setSelectedTokenIds] = useState<Set<string>>(new Set());
-  const [selectedPermKeys, setSelectedPermKeys] = useState<Set<string>>(new Set());
-
-  // Template editor state
-  const [editingTplId, setEditingTplId] = useState<string | null>(null);
-  const [showTplEditor, setShowTplEditor] = useState(false);
-  const [tplForm, setTplForm] = useState<Omit<TokenTemplate, "id">>(EMPTY_TEMPLATE());
-  const [repoSearch, setRepoSearch] = useState("");
-  const [manualRepoText, setManualRepoText] = useState("");
-  const [regexPreview, setRegexPreview] = useState<string[] | null>(null);
-  const [permSearch, setPermSearch] = useState("");
-  const [permGroup, setPermGroup] = useState<"all" | "repository" | "organization">("all");
-  const [customPermJson, setCustomPermJson] = useState("");
-  const [appGrantedPerms, setAppGrantedPerms] = useState<Record<string, GrantedLevel> | null>(null);
-  const [grantedLoading, setGrantedLoading] = useState(false);
-
-  // App editor state
-  const [appForm, setAppForm] = useState(EMPTY_APP);
-  const [detectedInstalls, setDetectedInstalls] = useState<
-    Array<{ id: string; account: string; repository_selection: string }>
-  >([]);
-
-  // Automation editor state
-  const [jobForm, setJobForm] = useState(EMPTY_JOB());
-
-  // Settings form state
-  const [settingsForm, setSettingsForm] = useState<GlobalSettings>(state.settings);
-  const [webhookHeadersText, setWebhookHeadersText] = useState("{}");
-
-  const flash = useCallback((variant: "success" | "critical" | "info", text: string) => {
-    setNotice({ variant, text });
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
   }, []);
 
-  const refreshState = useCallback(async () => {
-    const data = await apiJson<StudioState>("/api/state");
+  const flash = useCallback((kind: "success" | "critical" | "info", text: string) => {
+    setNotice({ kind, text });
+  }, []);
+
+  const loadState = useCallback(async () => {
+    const data = await apiFetch<StudioState>("/api/state");
     setState(data);
-    setSettingsForm(data.settings);
-    setWebhookHeadersText(JSON.stringify(data.settings.webhook_headers || {}, null, 2));
-  }, []);
-
-  const loadRepos = useCallback(async () => {
-    try {
-      const list = await apiJson<RepoItem[]>("/api/repos");
-      setRepos(list);
-      setReposLoaded(true);
-    } catch {
-      setReposLoaded(true);
-    }
-  }, []);
-
-  const loadAppGrantedPerms = useCallback(async (appId: string) => {
-    if (!appId) {
-      setAppGrantedPerms(null);
-      return;
-    }
-    setGrantedLoading(true);
-    try {
-      const res = await apiJson<{ permissions: Record<string, GrantedLevel> }>(`/api/apps/${appId}/permissions`);
-      setAppGrantedPerms(res.permissions || {});
-    } catch {
-      setAppGrantedPerms(null);
-    } finally {
-      setGrantedLoading(false);
-    }
   }, []);
 
   useEffect(() => {
     (async () => {
       try {
-        const me = await apiJson<{ authenticated: boolean; user?: UserInfo }>("/api/me");
+        const me = await apiFetch<{ authenticated: boolean; user?: UserInfo }>("/api/me");
         if (me.authenticated && me.user) {
           setUser(me.user);
-          await refreshState();
+          await loadState();
         }
-      } catch {
-        setUser(null);
+      } catch (e: any) {
+        flash("critical", e.message);
       } finally {
         setAuthLoading(false);
       }
     })();
-  }, [refreshState]);
+  }, [loadState, flash]);
 
-  const activeTokens = useMemo(
-    () => state.issued_tokens.filter((t) => !t.revoked),
-    [state.issued_tokens]
+  const copyText = useCallback(
+    async (text: string, label?: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        flash("success", label || t.copied);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        flash("success", label || t.copied);
+      }
+    },
+    [flash, t.copied]
   );
 
-  const filteredPerms = useMemo(() => {
-    const q = permSearch.trim().toLowerCase();
-    return GITHUB_PERMISSIONS.filter((p) => {
-      if (permGroup !== "all" && p.group !== permGroup) return false;
-      if (!q) return true;
-      return (
-        p.key.toLowerCase().includes(q) ||
-        p.label.toLowerCase().includes(q) ||
-        (PERM_LABELS_ZH[p.key] || "").toLowerCase().includes(q) ||
-        p.desc.toLowerCase().includes(q)
-      );
-    });
-  }, [permSearch, permGroup]);
+  // ---------------- Apps State ----------------
+  const [appEditId, setAppEditId] = useState<string>("");
+  const [appName, setAppName] = useState("");
+  const [appClientId, setAppClientId] = useState("");
+  const [appInstallId, setAppInstallId] = useState("");
+  const [appHostname, setAppHostname] = useState("api.github.com");
+  const [appPem, setAppPem] = useState("");
+  const [detectedInstalls, setDetectedInstalls] = useState<
+    Array<{ id: string; account: string; repository_selection: string }>
+  >([]);
 
-  const filteredRepos = useMemo(() => {
-    const q = repoSearch.trim().toLowerCase();
-    if (!q) return repos;
-    return repos.filter(
-      (r) => r.name.toLowerCase().includes(q) || r.full_name.toLowerCase().includes(q)
-    );
-  }, [repos, repoSearch]);
-
-  const copyText = async (text: string, tag: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedId(tag);
-    flash("success", t.copied);
-    setTimeout(() => setCopiedId((cur) => (cur === tag ? "" : cur)), 1800);
+  const resetAppForm = () => {
+    setAppEditId("");
+    setAppName("");
+    setAppClientId("");
+    setAppInstallId("");
+    setAppHostname("api.github.com");
+    setAppPem("");
+    setDetectedInstalls([]);
   };
 
-  // --- Template Editor Actions ---
-  const openCreateTemplate = () => {
-    const defaultAppId = state.apps[0]?.id || "";
-    setEditingTplId(null);
-    setTplForm(EMPTY_TEMPLATE(defaultAppId));
-    setManualRepoText("");
-    setCustomPermJson("");
-    setRegexPreview(null);
-    setSelectedPermKeys(new Set());
-    setShowTplEditor(true);
-    if (!reposLoaded) void loadRepos();
-    void loadAppGrantedPerms(defaultAppId);
-  };
-
-  const openEditTemplate = (t: TokenTemplate) => {
-    setEditingTplId(t.id);
-    const { id: _id, ...rest } = t;
-    setTplForm({ ...rest, permissions: { ...(t.permissions || {}) }, repositories: [...(t.repositories || [])] });
-    setManualRepoText((t.repositories || []).join(", "));
-    setCustomPermJson("");
-    setRegexPreview(null);
-    setSelectedPermKeys(new Set());
-    setShowTplEditor(true);
-    if (!reposLoaded) void loadRepos();
-    void loadAppGrantedPerms(t.app_id);
-  };
-
-  const saveTemplateAsCopy = async () => {
+  const handleSaveApp = async () => {
     setBusy(true);
     try {
-      const mergedPerms: Record<string, PermissionLevel> = { ...tplForm.permissions };
-      if (customPermJson.trim()) {
-        Object.assign(mergedPerms, JSON.parse(customPermJson) as Record<string, PermissionLevel>);
-      }
-      const manualFromText = manualRepoText.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
-      const finalRepos =
-        tplForm.repo_mode === "manual"
-          ? Array.from(new Set([...tplForm.repositories, ...manualFromText]))
-          : tplForm.repositories;
-      const base = tplForm.name.replace(/-copy(-\d+)?$/, "");
-      const copyName = `${base}-copy`;
-      await apiJson("/api/templates", {
-        method: "POST",
-        body: JSON.stringify({ ...tplForm, name: copyName, permissions: mergedPerms, repositories: finalRepos }),
-      });
-      setShowTplEditor(false);
-      await refreshState();
-      flash("success", t.msgTplSavedCopy(copyName));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const saveTemplate = async () => {
-    setBusy(true);
-    try {
-      const mergedPerms: Record<string, PermissionLevel> = { ...tplForm.permissions };
-      if (customPermJson.trim()) {
-        const extra = JSON.parse(customPermJson) as Record<string, PermissionLevel>;
-        Object.assign(mergedPerms, extra);
-      }
-      const manualFromText = manualRepoText
-        .split(/[\n,]/)
-        .map((x) => x.trim())
-        .filter(Boolean);
-      const finalRepos =
-        tplForm.repo_mode === "manual"
-          ? Array.from(new Set([...tplForm.repositories, ...manualFromText]))
-          : tplForm.repositories;
-
-      const payload = { ...tplForm, permissions: mergedPerms, repositories: finalRepos };
-      if (editingTplId) {
-        await apiJson(`/api/templates/${editingTplId}`, { method: "PUT", body: JSON.stringify(payload) });
-        flash("success", t.msgTplUpdated(tplForm.name));
+      const payload = {
+        name: appName.trim(),
+        client_id: appClientId.trim(),
+        installation_id: appInstallId.trim(),
+        hostname: appHostname.trim() || "api.github.com",
+        pem: appPem.trim() || undefined,
+      };
+      if (appEditId) {
+        await apiFetch(`/api/apps/${appEditId}`, { method: "PUT", body: JSON.stringify(payload) });
+        flash("success", t.msgAppUpdated(payload.name));
       } else {
-        await apiJson("/api/templates", { method: "POST", body: JSON.stringify(payload) });
-        flash("success", t.msgTplCreated(tplForm.name));
+        await apiFetch("/api/apps", { method: "POST", body: JSON.stringify(payload) });
+        flash("success", t.msgAppSaved(payload.name));
       }
-      setShowTplEditor(false);
-      await refreshState();
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      resetAppForm();
+      await loadState();
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const getEffectiveMax = (key: string): GrantedLevel | undefined => {
-    const staticMax = PERM_MAX_MAP[key];
-    if (appGrantedPerms) {
-      const liveMax = appGrantedPerms[key];
-      if (!liveMax) return undefined;
-      if (!staticMax) return liveMax;
-      return PERM_RANK[liveMax] < PERM_RANK[staticMax] ? liveMax : staticMax;
-    }
-    return staticMax;
-  };
-
-  const applyBatchPermLevel = (level: PermissionLevel) => {
-    if (!selectedPermKeys.size) return;
-    setTplForm((prev) => {
-      const next = { ...prev.permissions };
-      for (const key of selectedPermKeys) {
-        if (!level) {
-          delete next[key];
-          continue;
+  const handleDetectInstallations = async () => {
+    setBusy(true);
+    try {
+      const data = await apiFetch<{ installations: Array<{ id: string; account: string; repository_selection: string }> }>(
+        "/api/installations/detect",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            client_id: appClientId.trim(),
+            hostname: appHostname.trim() || "api.github.com",
+            pem: appPem.trim(),
+            app_id: appEditId || undefined,
+          }),
         }
-        const eff = clampLevel(level, getEffectiveMax(key));
-        if (!eff) delete next[key];
-        else next[key] = eff;
-      }
-      return { ...prev, permissions: next };
-    });
-  };
-
-  const applyPermPreset = (preset: "max" | "readonly" | "readwrite" | "ci" | "clear") => {
-    if (preset === "clear") {
-      setTplForm((p) => ({ ...p, permissions: {} }));
-    } else if (preset === "max") {
-      const next: Record<string, PermissionLevel> = {};
-      for (const perm of GITHUB_PERMISSIONS) {
-        const eff = getEffectiveMax(perm.key);
-        if (eff) next[perm.key] = eff;
-      }
-      setTplForm((p) => ({ ...p, permissions: next }));
-    } else if (preset === "readonly") {
-      setTplForm((p) => ({ ...p, permissions: { contents: "read", metadata: "read", pull_requests: "read", issues: "read" } }));
-    } else if (preset === "readwrite") {
-      setTplForm((p) => ({ ...p, permissions: { contents: "write", metadata: "read", pull_requests: "write", issues: "write" } }));
-    } else if (preset === "ci") {
-      setTplForm((p) => ({ ...p, permissions: { contents: "write", metadata: "read", actions: "write", workflows: "write", checks: "write", deployments: "write" } }));
-    }
-  };
-
-  const previewRegexRepos = async () => {
-    setBusy(true);
-    try {
-      const res = await apiJson<{ matches: string[] }>("/api/repos/preview", {
-        method: "POST",
-        body: JSON.stringify({
-          include_regex: tplForm.repo_include_regex,
-          exclude_regex: tplForm.repo_exclude_regex,
-          visibility: tplForm.repo_visibility,
-          exclude_archived: tplForm.exclude_archived,
-          exclude_forks: tplForm.exclude_forks,
-        }),
-      });
-      setRegexPreview(res.matches);
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const generateSingleTemplate = async (id: string) => {
-    setBusy(true);
-    try {
-      const rec = await apiJson<IssuedTokenRecord>(`/api/templates/${id}/generate`, { method: "POST" });
-      await refreshState();
-      setNav("tokens");
-      flash("success", t.msgTokenIssued(rec.batch_name, rec.expires_at, rec.clamped_count));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const batchGenerateTemplates = async () => {
-    const ids = Array.from(selectedTplIds);
-    if (!ids.length) return;
-    setBusy(true);
-    try {
-      const res = await apiJson<{ results: IssuedTokenRecord[]; errors: Array<{ id: string; error: string }> }>(
-        "/api/templates/batch-generate",
-        { method: "POST", body: JSON.stringify({ ids }) }
       );
-      await refreshState();
-      setSelectedTplIds(new Set());
-      setNav("tokens");
+      setDetectedInstalls(data.installations);
+      if (data.installations.length === 1) {
+        setAppInstallId(data.installations[0].id);
+      }
+      flash("success", t.msgDetectedInstalls(data.installations.length));
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteApp = async (id: string) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/apps/${id}`, { method: "DELETE" });
+      await loadState();
+      flash("success", t.msgAppDeleted);
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ---------------- Templates State ----------------
+  const [selectedTplIds, setSelectedTplIds] = useState<string[]>([]);
+  const [editingTpl, setEditingTpl] = useState<TokenTemplate | null>(null);
+  const [calDate, setCalDate] = useState<string>(() => defaultFutureCalendar(2).date);
+  const [calTime, setCalTime] = useState<string>(() => defaultFutureCalendar(2).time);
+  const [extraReposText, setExtraReposText] = useState("");
+  const [customPermsText, setCustomPermsText] = useState("");
+  const [repoList, setRepoList] = useState<RepoItem[]>([]);
+  const [repoSearch, setRepoSearch] = useState("");
+  const [repoPreview, setRepoPreview] = useState<string[] | null>(null);
+  const [appGrantedPerms, setAppGrantedPerms] = useState<Record<string, GrantedLevel> | null>(null);
+  const [permSearch, setPermSearch] = useState("");
+  const [permGroupFilter, setPermGroupFilter] = useState<"all" | "repository" | "organization">("all");
+  const [selectedPermKeys, setSelectedPermKeys] = useState<string[]>([]);
+
+  const loadAppContext = useCallback(async (appId: string) => {
+    if (!appId) {
+      setRepoList([]);
+      setAppGrantedPerms(null);
+      return;
+    }
+    try {
+      const [reposRes, permsRes] = await Promise.all([
+        apiFetch<{ repositories: RepoItem[] }>(`/api/repos?app_id=${encodeURIComponent(appId)}`),
+        apiFetch<{ permissions: Record<string, GrantedLevel> }>(`/api/apps/${encodeURIComponent(appId)}/permissions`),
+      ]);
+      setRepoList(reposRes.repositories || []);
+      setAppGrantedPerms(permsRes.permissions || null);
+    } catch {
+      setRepoList([]);
+      setAppGrantedPerms(null);
+    }
+  }, []);
+
+  const openTemplateEditor = useCallback(
+    (tpl: TokenTemplate | null) => {
+      const target = tpl
+        ? {
+            ...tpl,
+            expiry_target: tpl.expiry_target || "duration",
+            expires_on: tpl.expires_on || "",
+            permissions: { ...tpl.permissions },
+            repositories: [...tpl.repositories],
+          }
+        : newBlankTemplate(state.apps[0]?.id || "");
+      const knownKeys = new Set(GITHUB_PERMISSIONS.map((p) => p.key));
+      const extraPerms: Record<string, PermissionLevel> = {};
+      const cleanPerms: Record<string, PermissionLevel> = {};
+      for (const [k, v] of Object.entries(target.permissions || {})) {
+        if (knownKeys.has(k)) cleanPerms[k] = v;
+        else if (v) extraPerms[k] = v;
+      }
+      target.permissions = cleanPerms;
+      setCustomPermsText(Object.keys(extraPerms).length ? JSON.stringify(extraPerms, null, 2) : "");
+      setExtraReposText("");
+      setRepoPreview(null);
+      setSelectedPermKeys([]);
+      const calParts = parseIsoToLocalParts(target.expires_on);
+      setCalDate(calParts.date);
+      setCalTime(calParts.time);
+      setEditingTpl(target);
+      if (target.app_id) {
+        loadAppContext(target.app_id);
+      }
+    },
+    [state.apps, loadAppContext]
+  );
+
+  const buildTemplatePayload = (): TokenTemplate | null => {
+    if (!editingTpl) return null;
+    const mergedPerms: Record<string, PermissionLevel> = { ...editingTpl.permissions };
+    if (customPermsText.trim()) {
+      const parsed = JSON.parse(customPermsText);
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v === "read" || v === "write" || v === "admin") {
+          mergedPerms[k] = v;
+        }
+      }
+    }
+    const extraRepos = extraReposText
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const mergedRepos = Array.from(new Set([...editingTpl.repositories, ...extraRepos]));
+    const expiresOnIso =
+      editingTpl.expiry_mode === "proxy_lease" && editingTpl.expiry_target === "calendar"
+        ? combineLocalDateTimeToIso(calDate, calTime)
+        : "";
+    return {
+      ...editingTpl,
+      name: editingTpl.name.trim(),
+      repositories: mergedRepos,
+      permissions: mergedPerms,
+      expires_on: expiresOnIso,
+    };
+  };
+
+  const handleSaveTemplate = async (asCopy = false) => {
+    setBusy(true);
+    try {
+      const payload = buildTemplatePayload();
+      if (!payload) return;
+      if (payload.expiry_mode === "proxy_lease" && payload.expiry_target === "calendar") {
+        const ts = payload.expires_on ? Date.parse(payload.expires_on) : NaN;
+        if (!Number.isFinite(ts) || ts <= Date.now() + 30_000) {
+          flash("critical", t.tplCalInvalid);
+          setBusy(false);
+          return;
+        }
+      }
+      if (asCopy || !payload.id) {
+        const copyPayload = asCopy ? { ...payload, id: "", name: `${payload.name}-copy` } : payload;
+        await apiFetch("/api/templates", { method: "POST", body: JSON.stringify(copyPayload) });
+        flash("success", asCopy ? t.msgTplSavedCopy(copyPayload.name) : t.msgTplCreated(copyPayload.name));
+      } else {
+        await apiFetch(`/api/templates/${payload.id}`, { method: "PUT", body: JSON.stringify(payload) });
+        flash("success", t.msgTplUpdated(payload.name));
+      }
+      setEditingTpl(null);
+      await loadState();
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGenerateToken = async (tplId: string) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ record: IssuedTokenRecord }>(`/api/templates/${tplId}/generate`, { method: "POST" });
+      await loadState();
+      setTab("tokens");
       flash(
-        res.errors.length ? "info" : "success",
-        t.msgBatchGen(res.results.length, res.errors.length, res.errors[0]?.error)
+        "success",
+        t.msgTokenIssued(
+          res.record.batch_name,
+          formatLocalDateTime(res.record.expires_at, locale),
+          res.record.clamped_count
+        )
       );
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const batchDeleteTemplates = async () => {
-    const ids = Array.from(selectedTplIds);
-    if (!ids.length) return;
+  const handleBatchGenerate = async () => {
+    if (!selectedTplIds.length) return;
     setBusy(true);
     try {
-      const res = await apiJson<{ deleted: number }>("/api/templates/batch-delete", {
+      const res = await apiFetch<{
+        results: Array<{ id: string; ok: boolean; error?: string }>;
+      }>("/api/templates/batch-generate", {
         method: "POST",
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({ ids: selectedTplIds }),
       });
-      setSelectedTplIds(new Set());
-      await refreshState();
-      flash("success", t.msgTplBatchDel(res.deleted));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      const ok = res.results.filter((r) => r.ok).length;
+      const failList = res.results.filter((r) => !r.ok);
+      await loadState();
+      setTab("tokens");
+      flash("success", t.msgBatchGen(ok, failList.length, failList[0]?.error));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const duplicateSingleTemplate = async (id: string) => {
+  const handleDuplicateTemplate = async (id: string) => {
     setBusy(true);
     try {
-      const copy = await apiJson<TokenTemplate>(`/api/templates/${id}/duplicate`, { method: "POST" });
-      await refreshState();
-      flash("success", t.msgTplCopied(copy.name));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      const res = await apiFetch<{ template: TokenTemplate }>(`/api/templates/${id}/duplicate`, { method: "POST" });
+      await loadState();
+      flash("success", t.msgTplCopied(res.template.name));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const batchDuplicateTemplates = async () => {
-    const ids = Array.from(selectedTplIds);
-    if (!ids.length) return;
+  const handleBatchDuplicate = async () => {
+    if (!selectedTplIds.length) return;
     setBusy(true);
     try {
-      const res = await apiJson<{ created: TokenTemplate[] }>("/api/templates/batch-duplicate", {
+      const res = await apiFetch<{ created: TokenTemplate[] }>("/api/templates/batch-duplicate", {
         method: "POST",
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({ ids: selectedTplIds }),
       });
-      setSelectedTplIds(new Set());
-      await refreshState();
+      await loadState();
       flash("success", t.msgTplBatchDup(res.created.length));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const importTemplatesFile = async (file: File) => {
+  const handleBatchDeleteTemplates = async () => {
+    if (!selectedTplIds.length) return;
     setBusy(true);
     try {
-      const raw = JSON.parse(await file.text());
-      const res = await apiJson<{ imported: number }>("/api/templates/import", {
+      const res = await apiFetch<{ deleted: number }>("/api/templates/batch-delete", {
         method: "POST",
-        body: JSON.stringify(raw),
+        body: JSON.stringify({ ids: selectedTplIds }),
       });
-      await refreshState();
-      flash("success", t.msgTplImported(res.imported));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      setSelectedTplIds([]);
+      await loadState();
+      flash("success", t.msgTplBatchDel(res.deleted));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const exportSelectedTemplates = () => {
-    const list = selectedTplIds.size
-      ? state.templates.filter((t) => selectedTplIds.has(t.id))
+  const handleExportTemplates = () => {
+    const list = selectedTplIds.length
+      ? state.templates.filter((x) => selectedTplIds.includes(x.id))
       : state.templates;
     const blob = new Blob([JSON.stringify(list, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "gh-token-templates.json";
+    a.download = `gh-token-templates-${toLocalDateStr(new Date())}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  // --- Tokens Actions ---
-  const revokeSingleToken = async (tok: IssuedTokenRecord) => {
+  const handleImportTemplates = async (file: File) => {
     setBusy(true);
     try {
-      await apiJson("/api/tokens/revoke", {
+      const raw = await file.text();
+      const parsed = JSON.parse(raw);
+      const templates = Array.isArray(parsed) ? parsed : [parsed];
+      const res = await apiFetch<{ imported: number }>("/api/templates/import", {
         method: "POST",
-        body: JSON.stringify({ token: tok.token, hostname: tok.hostname }),
+        body: JSON.stringify({ templates }),
       });
-      await refreshState();
-      flash("success", t.msgTokenRevoked(tok.batch_name));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      await loadState();
+      flash("success", t.msgTplImported(res.imported));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const batchRevokeTokens = async () => {
-    const ids = Array.from(selectedTokenIds);
-    if (!ids.length) return;
+  const handlePreviewRepos = async () => {
+    if (!editingTpl?.app_id) return;
     setBusy(true);
     try {
-      const res = await apiJson<{ revoked: number }>("/api/tokens/batch-revoke", {
+      const res = await apiFetch<{ matched: string[] }>("/api/repos/preview", {
         method: "POST",
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({
+          app_id: editingTpl.app_id,
+          repo_mode: editingTpl.repo_mode,
+          repo_visibility: editingTpl.repo_visibility,
+          repo_include_regex: editingTpl.repo_include_regex,
+          repo_exclude_regex: editingTpl.repo_exclude_regex,
+          exclude_archived: editingTpl.exclude_archived,
+          exclude_forks: editingTpl.exclude_forks,
+          repositories: editingTpl.repositories,
+        }),
       });
-      setSelectedTokenIds(new Set());
-      await refreshState();
-      flash("success", t.msgBatchRevoked(res.revoked));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      setRepoPreview(res.matched);
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  // --- Apps Actions ---
-  const saveApp = async () => {
-    setBusy(true);
-    try {
-      if (appForm.id) {
-        await apiJson(`/api/apps/${appForm.id}`, { method: "PUT", body: JSON.stringify(appForm) });
-        flash("success", t.msgAppUpdated(appForm.name));
-      } else {
-        await apiJson("/api/apps", { method: "POST", body: JSON.stringify(appForm) });
-        flash("success", t.msgAppSaved(appForm.name));
+  const applyPermPreset = (preset: "max" | "readonly" | "write" | "ci" | "clear") => {
+    if (!editingTpl) return;
+    const next: Record<string, PermissionLevel> = {};
+    if (preset === "max") {
+      for (const p of GITHUB_PERMISSIONS) {
+        const cap = appGrantedPerms ? appGrantedPerms[p.key] : PERM_MAX_MAP[p.key];
+        if (cap) next[p.key] = cap;
       }
-      setAppForm(EMPTY_APP);
-      setDetectedInstalls([]);
-      await refreshState();
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const detectInstallations = async () => {
-    setBusy(true);
-    try {
-      const list = await apiJson<Array<{ id: string; account: string; repository_selection: string }>>(
-        "/api/installations/detect",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            app_id: appForm.id || undefined,
-            client_id: appForm.client_id,
-            hostname: appForm.hostname,
-            pem_content: appForm.pem_content,
-          }),
+    } else if (preset === "readonly") {
+      for (const p of GITHUB_PERMISSIONS) {
+        if (p.levels.includes("read")) {
+          const cap = appGrantedPerms ? appGrantedPerms[p.key] : "read";
+          if (cap) next[p.key] = clampLevel("read", cap);
         }
-      );
-      setDetectedInstalls(list);
-      if (list.length === 1) {
-        setAppForm((prev) => ({ ...prev, installation_id: list[0].id }));
       }
-      flash("info", t.msgDetectedInstalls(list.length));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+    } else if (preset === "write") {
+      const want: Record<string, PermissionLevel> = {
+        contents: "write",
+        metadata: "read",
+        pull_requests: "write",
+        issues: "write",
+      };
+      for (const [k, v] of Object.entries(want)) {
+        const cap = appGrantedPerms ? appGrantedPerms[k] : PERM_MAX_MAP[k];
+        if (cap) next[k] = clampLevel(v, cap);
+      }
+    } else if (preset === "ci") {
+      const want: Record<string, PermissionLevel> = {
+        contents: "write",
+        metadata: "read",
+        actions: "write",
+        workflows: "write",
+        checks: "write",
+        statuses: "write",
+        deployments: "write",
+        packages: "write",
+      };
+      for (const [k, v] of Object.entries(want)) {
+        const cap = appGrantedPerms ? appGrantedPerms[k] : PERM_MAX_MAP[k];
+        if (cap) next[k] = clampLevel(v, cap);
+      }
+    }
+    setEditingTpl({ ...editingTpl, permissions: next });
+  };
+
+  const applyBatchPermLevel = (level: PermissionLevel | "max") => {
+    if (!editingTpl || !selectedPermKeys.length) return;
+    const next = { ...editingTpl.permissions };
+    for (const key of selectedPermKeys) {
+      const def = GITHUB_PERMISSIONS.find((p) => p.key === key);
+      if (!def) continue;
+      const cap = appGrantedPerms ? appGrantedPerms[key] : PERM_MAX_MAP[key];
+      if (level === "") {
+        delete next[key];
+      } else if (level === "max") {
+        if (cap) next[key] = cap;
+      } else {
+        const best = def.levels.includes(level) ? level : def.levels[def.levels.length - 1];
+        if (cap) next[key] = clampLevel(best, cap);
+      }
+    }
+    setEditingTpl({ ...editingTpl, permissions: next });
+  };
+
+  // ---------------- Tokens State ----------------
+  const [selectedTokenIds, setSelectedTokenIds] = useState<string[]>([]);
+
+  const tokenStats = useMemo(() => {
+    let active = 0;
+    let expired = 0;
+    let revoked = 0;
+    for (const tok of state.tokens) {
+      if (tok.revoked) revoked++;
+      else if (Date.parse(tok.expires_at) <= nowMs) expired++;
+      else active++;
+    }
+    return { active, expired, revoked, total: state.tokens.length };
+  }, [state.tokens, nowMs]);
+
+  const handleRevokeToken = async (tok: IssuedTokenRecord) => {
+    setBusy(true);
+    try {
+      await apiFetch("/api/tokens/revoke", { method: "POST", body: JSON.stringify({ id: tok.id }) });
+      await loadState();
+      flash("success", t.msgTokenRevoked(tok.batch_name));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const deleteApp = async (id: string) => {
+  const handleBatchRevoke = async () => {
+    if (!selectedTokenIds.length) return;
     setBusy(true);
     try {
-      await apiJson(`/api/apps/${id}`, { method: "DELETE" });
-      await refreshState();
-      flash("success", t.msgAppDeleted);
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // --- Automations Actions ---
-  const createJob = async () => {
-    setBusy(true);
-    try {
-      await apiJson("/api/automations", { method: "POST", body: JSON.stringify(jobForm) });
-      setJobForm(EMPTY_JOB(state.templates[0]?.id || ""));
-      await refreshState();
-      flash("success", t.msgJobCreated);
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggleJob = async (job: AutomationJob) => {
-    await apiJson(`/api/automations/${job.id}`, { method: "PUT", body: JSON.stringify({ enabled: !job.enabled }) });
-    await refreshState();
-  };
-
-  const runJobNow = async (job: AutomationJob) => {
-    setBusy(true);
-    try {
-      const rec = await apiJson<IssuedTokenRecord>(`/api/automations/${job.id}/run`, { method: "POST" });
-      await refreshState();
-      flash("success", t.msgJobRan(job.name, rec.batch_name));
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const runAllJobs = async () => {
-    setBusy(true);
-    try {
-      const res = await apiJson<{ results: IssuedTokenRecord[]; errors: Array<{ job: string; error: string }> }>(
-        "/api/automations/run-all",
-        { method: "POST" }
-      );
-      await refreshState();
-      flash(
-        res.errors.length ? "info" : "success",
-        t.msgRunAll(res.results.length, res.errors.length, res.errors[0]?.error)
-      );
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const deleteJob = async (id: string) => {
-    await apiJson(`/api/automations/${id}`, { method: "DELETE" });
-    await refreshState();
-  };
-
-  // --- Settings Actions ---
-  const saveSettings = async () => {
-    setBusy(true);
-    try {
-      const headers = webhookHeadersText.trim() ? JSON.parse(webhookHeadersText) : {};
-      await apiJson("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({ ...settingsForm, webhook_headers: headers }),
+      const res = await apiFetch<{ revoked: number }>("/api/tokens/batch-revoke", {
+        method: "POST",
+        body: JSON.stringify({ ids: selectedTokenIds }),
       });
-      await refreshState();
-      flash("success", t.msgSettingsSaved);
-    } catch (e) {
-      flash("critical", e instanceof Error ? e.message : String(e));
+      setSelectedTokenIds([]);
+      await loadState();
+      flash("success", t.msgBatchRevoked(res.revoked));
+    } catch (e: any) {
+      flash("critical", e.message);
     } finally {
       setBusy(false);
     }
   };
 
-  const logout = async () => {
-    await fetch("/auth/logout", { method: "POST" });
-    setUser(null);
+  const handlePruneTokens = async () => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ pruned: number }>("/api/tokens/prune", { method: "POST" });
+      setSelectedTokenIds([]);
+      await loadState();
+      flash("success", t.msgPruned(res.pruned));
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
   };
 
+  const handleExtractNativeToken = async (tok: IssuedTokenRecord) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ token: string; expires_at: string }>(`/api/tokens/${tok.id}/exchange`, {
+        method: "POST",
+      });
+      await copyText(res.token, t.msgExtractedNative(formatLocalDateTime(res.expires_at, locale)));
+      await loadState();
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ---------------- Automations State ----------------
+  const [jobName, setJobName] = useState("");
+  const [jobTplId, setJobTplId] = useState("");
+  const [jobTrigger, setJobTrigger] = useState<"interval" | "daily" | "weekly" | "once">("daily");
+  const [jobIntervalVal, setJobIntervalVal] = useState(12);
+  const [jobIntervalUnit, setJobIntervalUnit] = useState<"minutes" | "hours" | "days">("hours");
+  const [jobTime, setJobTime] = useState("09:00");
+  const [jobRunDate, setJobRunDate] = useState(() => toLocalDateStr(new Date()));
+  const [jobWeekday, setJobWeekday] = useState(0);
+
+  const handleAddJob = async () => {
+    setBusy(true);
+    try {
+      await apiFetch("/api/automations", {
+        method: "POST",
+        body: JSON.stringify({
+          name: jobName.trim(),
+          template_id: jobTplId || state.templates[0]?.id || "",
+          trigger_type: jobTrigger,
+          interval_value: jobIntervalVal,
+          interval_unit: jobIntervalUnit,
+          time_of_day: jobTime,
+          timezone_offset_min: -new Date().getTimezoneOffset(),
+          run_date: jobRunDate,
+          weekday: jobWeekday,
+          enabled: true,
+          notify: true,
+        }),
+      });
+      setJobName("");
+      await loadState();
+      flash("success", t.msgJobCreated);
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleJob = async (job: AutomationJob) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/automations/${job.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled: !job.enabled }),
+      });
+      await loadState();
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunJob = async (job: AutomationJob) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ record: IssuedTokenRecord }>(`/api/automations/${job.id}/run`, { method: "POST" });
+      await loadState();
+      flash("success", t.msgJobRan(job.name, res.record.batch_name));
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunAllJobs = async () => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ results: Array<{ ok: boolean; error?: string }> }>("/api/automations/run-all", {
+        method: "POST",
+      });
+      const ok = res.results.filter((r) => r.ok).length;
+      const failList = res.results.filter((r) => !r.ok);
+      await loadState();
+      flash("success", t.msgRunAll(ok, failList.length, failList[0]?.error));
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteJob = async (id: string) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/automations/${id}`, { method: "DELETE" });
+      await loadState();
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ---------------- Settings State ----------------
+  const [setApiVer, setSetApiVer] = useState(state.settings.api_version);
+  const [setJwtMin, setSetJwtMin] = useState(state.settings.jwt_duration_min);
+  const [setWhEnabled, setSetWhEnabled] = useState(state.settings.webhook_enabled);
+  const [setWhUrl, setSetWhUrl] = useState(state.settings.webhook_url);
+  const [setWhHeaders, setSetWhHeaders] = useState("{}");
+
+  useEffect(() => {
+    setSetApiVer(state.settings.api_version);
+    setSetJwtMin(state.settings.jwt_duration_min);
+    setSetWhEnabled(state.settings.webhook_enabled);
+    setSetWhUrl(state.settings.webhook_url);
+    setSetWhHeaders(JSON.stringify(state.settings.webhook_headers || {}, null, 2));
+  }, [state.settings]);
+
+  const handleSaveSettings = async () => {
+    setBusy(true);
+    try {
+      const headersObj = setWhHeaders.trim() ? JSON.parse(setWhHeaders) : {};
+      await apiFetch("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          api_version: setApiVer.trim() || "2026-03-10",
+          jwt_duration_min: Math.max(1, Math.min(10, Number(setJwtMin) || 9)),
+          webhook_enabled: setWhEnabled,
+          webhook_url: setWhUrl.trim(),
+          webhook_headers: headersObj,
+        }),
+      });
+      await loadState();
+      flash("success", t.msgSettingsSaved);
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const appById = useMemo(() => new Map(state.apps.map((a) => [a.id, a])), [state.apps]);
+  const tplById = useMemo(() => new Map(state.templates.map((x) => [x.id, x])), [state.templates]);
+
+  const visibleRepos = useMemo(() => {
+    const q = repoSearch.trim().toLowerCase();
+    return repoList.filter((r) => !q || r.name.toLowerCase().includes(q) || r.full_name.toLowerCase().includes(q));
+  }, [repoList, repoSearch]);
+
+  const visiblePerms = useMemo(() => {
+    const q = permSearch.trim().toLowerCase();
+    return GITHUB_PERMISSIONS.filter((p) => {
+      if (permGroupFilter !== "all" && p.group !== permGroupFilter) return false;
+      if (!q) return true;
+      const zhLabel = PERM_LABELS_ZH[p.key] || "";
+      const zhDesc = PERM_DESC_ZH[p.key] || "";
+      return (
+        p.key.toLowerCase().includes(q) ||
+        p.label.toLowerCase().includes(q) ||
+        p.desc.toLowerCase().includes(q) ||
+        zhLabel.toLowerCase().includes(q) ||
+        zhDesc.toLowerCase().includes(q)
+      );
+    });
+  }, [permSearch, permGroupFilter]);
+
+  const calendarPreviewText = useMemo(() => {
+    const iso = combineLocalDateTimeToIso(calDate, calTime);
+    if (!iso) return { valid: false, text: t.tplCalInvalid };
+    const diff = Date.parse(iso) - nowMs;
+    if (diff <= 30_000) return { valid: false, text: t.tplCalInvalid };
+    return {
+      valid: true,
+      text: t.tplCalPreview(formatLocalDateTime(iso, locale), formatRemaining(diff, locale)),
+    };
+  }, [calDate, calTime, nowMs, locale, t]);
+
+  const applyQuickCalendarDays = (days: number) => {
+    const d = new Date(Date.now() + days * 86400_000);
+    setCalDate(toLocalDateStr(d));
+    setCalTime(toLocalTimeStr(d));
+  };
+
+  // ---------------- Auth Gate ----------------
   if (authLoading) {
     return (
-      <Stack align="center" justify="center" style={{ minHeight: "100vh" }} gap="normal">
-        <Spinner size="large" />
-        <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-          {t.checkingSession}
-        </Text>
-      </Stack>
+      <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", backgroundColor: "var(--bgColor-default)" }}>
+        <Stack direction="horizontal" align="center" gap="normal">
+          <Spinner size="medium" />
+          <Text>{t.checkingSession}</Text>
+        </Stack>
+      </div>
     );
   }
 
-  // OAuth Login Gate (GitHub Primer style)
   if (!user) {
     return (
-      <Stack
-        align="center"
-        justify="center"
-        style={{ minHeight: "100vh", backgroundColor: "var(--bgColor-muted)", padding: "24px" }}
-      >
-        <div style={{ ...cardStyle, width: "100%", maxWidth: "420px", padding: "32px" }}>
-          <Stack align="center" gap="normal">
-            <MarkGithubIcon size={48} />
-            <Heading as="h1" style={{ fontSize: "24px", fontWeight: 600 }}>
-              GitHub App Token Studio
+      <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 24, backgroundColor: "var(--bgColor-muted)" }}>
+        <div style={{ ...CARD_STYLE, maxWidth: 440, width: "100%", padding: 32, textAlign: "center" }}>
+          <Stack direction="vertical" align="center" gap="normal">
+            <MarkGithubIcon size={40} />
+            <Heading as="h1" style={{ fontSize: 22 }}>
+              {t.appTitle}
             </Heading>
-            <Text as="p" size="small" style={{ color: "var(--fgColor-muted)", textAlign: "center" }}>
-              {t.loginSubtitle}
-            </Text>
+            <GuideText>{t.loginSubtitle}</GuideText>
             <Button
               variant="primary"
               size="large"
-              leadingVisual={LockIcon}
               block
-              disabled={authRedirecting}
+              disabled={redirectingLogin}
+              leadingVisual={MarkGithubIcon}
               onClick={() => {
-                if (authRedirecting) return;
-                setAuthRedirecting(true);
-                window.location.assign("/auth/login");
+                setRedirectingLogin(true);
+                window.location.href = "/auth/login";
               }}
             >
-              {authRedirecting ? t.redirectingGithub : t.signInGithub}
+              {redirectingLogin ? t.redirectingGithub : t.signInGithub}
             </Button>
+            <SegmentedControl
+              aria-label="Language"
+              size="small"
+              onChange={(idx) => toggleLocale(idx === 0 ? "zh" : "en")}
+            >
+              <SegmentedControl.Button selected={locale === "zh"}>中文</SegmentedControl.Button>
+              <SegmentedControl.Button selected={locale === "en"}>English</SegmentedControl.Button>
+            </SegmentedControl>
           </Stack>
         </div>
-      </Stack>
+      </div>
     );
   }
 
-  const allTemplatesSelected =
-    state.templates.length > 0 && selectedTplIds.size === state.templates.length;
-  const allActiveTokensSelected =
-    activeTokens.length > 0 && selectedTokenIds.size === activeTokens.length;
-  const allVisiblePermsSelected =
-    filteredPerms.length > 0 && filteredPerms.every((p) => selectedPermKeys.has(p.key));
+  const origin = window.location.origin;
 
   return (
-    <div style={{ minHeight: "100vh", backgroundColor: "var(--bgColor-default)" }}>
+    <div style={{ minHeight: "100vh", backgroundColor: "var(--bgColor-muted)" }}>
       <Header>
         <Header.Item>
-          <Header.Link href="#" onClick={(e) => { e.preventDefault(); setNav("templates"); }}>
-            <MarkGithubIcon size={28} />
-            <Text weight="semibold" style={{ marginLeft: "10px", fontSize: "15px" }}>
-              {t.devSettings}
-            </Text>
-            <Text style={{ margin: "0 8px", opacity: 0.5 }}>/</Text>
-            <Text weight="semibold">GitHub App Token Studio</Text>
+          <Header.Link href="#" onClick={(e) => { e.preventDefault(); setTab("templates"); setEditingTpl(null); }}>
+            <MarkGithubIcon size={24} />
+            <span style={{ marginLeft: 8, fontWeight: 600 }}>{t.appTitle}</span>
           </Header.Link>
         </Header.Item>
         <Header.Item full />
@@ -834,96 +1051,94 @@ export default function App() {
           <SegmentedControl
             aria-label="Language"
             size="small"
-            onChange={(idx) => switchLocale(idx === 0 ? "zh" : "en")}
+            onChange={(idx) => toggleLocale(idx === 0 ? "zh" : "en")}
           >
-            <SegmentedControl.Button selected={locale === "zh"}>中</SegmentedControl.Button>
+            <SegmentedControl.Button selected={locale === "zh"}>中文</SegmentedControl.Button>
             <SegmentedControl.Button selected={locale === "en"}>EN</SegmentedControl.Button>
           </SegmentedControl>
         </Header.Item>
         <Header.Item>
           <SegmentedControl
-            aria-label="Theme mode"
+            aria-label="Theme"
             size="small"
-            onChange={(idx) => setColorMode(idx === 0 ? "day" : idx === 1 ? "night" : "auto")}
+            onChange={(idx) => setThemeChoice(idx === 0 ? "day" : idx === 1 ? "night" : "auto")}
           >
-            <SegmentedControl.IconButton
-              aria-label="Light"
-              icon={SunIcon}
-              selected={colorMode === "day"}
-            />
-            <SegmentedControl.IconButton
-              aria-label="Dark"
-              icon={MoonIcon}
-              selected={colorMode === "night"}
-            />
-            <SegmentedControl.Button selected={colorMode === "auto"}>Auto</SegmentedControl.Button>
+            <SegmentedControl.Button selected={themeChoice === "day"} leadingIcon={SunIcon}>
+              {t.themeLight}
+            </SegmentedControl.Button>
+            <SegmentedControl.Button selected={themeChoice === "night"} leadingIcon={MoonIcon}>
+              {t.themeDark}
+            </SegmentedControl.Button>
+            <SegmentedControl.Button selected={themeChoice === "auto"}>
+              {t.themeAuto}
+            </SegmentedControl.Button>
           </SegmentedControl>
         </Header.Item>
         <Header.Item>
-          <Stack direction="horizontal" align="center" gap="condensed">
-            {user.avatar_url ? <Avatar src={user.avatar_url} size={24} alt={user.login} /> : null}
-            <Text size="small" weight="semibold">
-              {user.login}
-            </Text>
-          </Stack>
+          <Header.Link href="https://github.com/settings/apps" target="_blank" rel="noreferrer">
+            {t.devSettings}
+          </Header.Link>
         </Header.Item>
         <Header.Item>
-          <Button size="small" variant="invisible" leadingVisual={SignOutIcon} onClick={logout} style={{ color: "inherit" }}>
-            {t.signOut}
-          </Button>
+          <Stack direction="horizontal" align="center" gap="condensed">
+            <Avatar src={user.avatar_url} size={24} alt={user.login} />
+            <Text style={{ fontSize: 13 }}>{user.login}</Text>
+            <Button
+              size="small"
+              variant="invisible"
+              leadingVisual={SignOutIcon}
+              onClick={async () => {
+                await apiFetch("/auth/logout", { method: "POST" });
+                setUser(null);
+              }}
+            >
+              {t.signOut}
+            </Button>
+          </Stack>
         </Header.Item>
       </Header>
 
-      <PageLayout containerWidth="xlarge" padding="normal">
-        <PageLayout.Pane position="start" width="small" divider="line" sticky>
-          <NavList aria-label="Developer settings navigation">
+      <PageLayout containerWidth="xlarge" padding="normal" columnGap="normal">
+        <PageLayout.Pane position="start" width="small" sticky>
+          <NavList>
             <NavList.Group title={t.navGroupTokens}>
               <NavList.Item
-                aria-current={nav === "templates" ? "page" : undefined}
-                onClick={() => { setNav("templates"); setShowTplEditor(false); }}
-              >
-                <NavList.LeadingVisual><KeyIcon /></NavList.LeadingVisual>
-                {t.navTemplates}
-                <NavList.TrailingVisual>
-                  <CounterLabel>{state.templates.length}</CounterLabel>
-                </NavList.TrailingVisual>
-              </NavList.Item>
-              <NavList.Item
-                aria-current={nav === "tokens" ? "page" : undefined}
-                onClick={() => setNav("tokens")}
+                aria-current={tab === "templates" ? "page" : undefined}
+                onClick={() => { setTab("templates"); setEditingTpl(null); }}
               >
                 <NavList.LeadingVisual><ShieldCheckIcon /></NavList.LeadingVisual>
-                {t.navTokens}
-                <NavList.TrailingVisual>
-                  <CounterLabel>{activeTokens.length}</CounterLabel>
-                </NavList.TrailingVisual>
+                {t.navTemplates}
+                <NavList.TrailingVisual><CounterLabel>{state.templates.length}</CounterLabel></NavList.TrailingVisual>
               </NavList.Item>
               <NavList.Item
-                aria-current={nav === "automations" ? "page" : undefined}
-                onClick={() => setNav("automations")}
+                aria-current={tab === "tokens" ? "page" : undefined}
+                onClick={() => setTab("tokens")}
+              >
+                <NavList.LeadingVisual><KeyIcon /></NavList.LeadingVisual>
+                {t.navTokens}
+                <NavList.TrailingVisual><CounterLabel>{tokenStats.active}</CounterLabel></NavList.TrailingVisual>
+              </NavList.Item>
+              <NavList.Item
+                aria-current={tab === "automations" ? "page" : undefined}
+                onClick={() => setTab("automations")}
               >
                 <NavList.LeadingVisual><WorkflowIcon /></NavList.LeadingVisual>
                 {t.navAutomations}
-                <NavList.TrailingVisual>
-                  <CounterLabel>{state.automations.length}</CounterLabel>
-                </NavList.TrailingVisual>
+                <NavList.TrailingVisual><CounterLabel>{state.automations.length}</CounterLabel></NavList.TrailingVisual>
               </NavList.Item>
             </NavList.Group>
-            <NavList.Divider />
             <NavList.Group title={t.navGroupConfig}>
               <NavList.Item
-                aria-current={nav === "apps" ? "page" : undefined}
-                onClick={() => setNav("apps")}
+                aria-current={tab === "apps" ? "page" : undefined}
+                onClick={() => setTab("apps")}
               >
                 <NavList.LeadingVisual><AppsIcon /></NavList.LeadingVisual>
-                GitHub Apps
-                <NavList.TrailingVisual>
-                  <CounterLabel>{state.apps.length}</CounterLabel>
-                </NavList.TrailingVisual>
+                {t.navApps}
+                <NavList.TrailingVisual><CounterLabel>{state.apps.length}</CounterLabel></NavList.TrailingVisual>
               </NavList.Item>
               <NavList.Item
-                aria-current={nav === "settings" ? "page" : undefined}
-                onClick={() => setNav("settings")}
+                aria-current={tab === "settings" ? "page" : undefined}
+                onClick={() => setTab("settings")}
               >
                 <NavList.LeadingVisual><GearIcon /></NavList.LeadingVisual>
                 {t.navSettings}
@@ -933,1331 +1148,1275 @@ export default function App() {
         </PageLayout.Pane>
 
         <PageLayout.Content>
-          <Stack gap="normal">
+          <Stack direction="vertical" gap="normal">
             {notice && (
               <Banner
-                title={notice.variant === "critical" ? t.noticeError : notice.variant === "success" ? t.noticeSuccess : t.noticeInfo}
+                variant={notice.kind === "critical" ? "critical" : notice.kind === "success" ? "success" : "info"}
+                title={notice.kind === "critical" ? t.noticeError : notice.kind === "success" ? t.noticeSuccess : t.noticeInfo}
                 description={notice.text}
-                variant={notice.variant}
                 onDismiss={() => setNotice(null)}
               />
             )}
 
-            {/* ===================== TEMPLATES VIEW ===================== */}
-            {nav === "templates" && !showTplEditor && (
-              <Stack gap="normal">
+            {/* ================= TEMPLATES LIST ================= */}
+            {tab === "templates" && !editingTpl && (
+              <Stack direction="vertical" gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">{t.tplTitle}</PageHeader.Title>
+                    <PageHeader.Title>{t.tplTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
                   <PageHeader.Actions>
-                    <Button variant="primary" leadingVisual={PlusIcon} onClick={openCreateTemplate}>
+                    <Button variant="primary" leadingVisual={PlusIcon} onClick={() => openTemplateEditor(null)}>
                       {t.tplNew}
                     </Button>
                   </PageHeader.Actions>
-
+                  <PageHeader.Description>
+                    <GuideText>{t.guideTemplatesPage}</GuideText>
+                  </PageHeader.Description>
                 </PageHeader>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                      <Stack direction="horizontal" align="center" gap="condensed">
-                        <Checkbox
-                          aria-label="Select all templates"
-                          checked={allTemplatesSelected}
-                          onChange={(e) => {
-                            if (e.target.checked) setSelectedTplIds(new Set(state.templates.map((t) => t.id)));
-                            else setSelectedTplIds(new Set());
-                          }}
-                        />
-                        <Text size="small" weight="semibold">
-                          {selectedTplIds.size > 0
-                            ? t.tplSelectedCount(selectedTplIds.size, state.templates.length)
-                            : t.tplTotalCount(state.templates.length)}
-                        </Text>
-                      </Stack>
-                      <Stack direction="horizontal" gap="condensed" wrap="wrap">
-                        <Button
-                          size="small"
-                          variant="primary"
-                          leadingVisual={KeyIcon}
-                          disabled={!selectedTplIds.size || busy}
-                          onClick={batchGenerateTemplates}
-                        >
-                          {t.tplBatchGenerate}{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
-                        </Button>
-                        <Button
-                          size="small"
-                          leadingVisual={DuplicateIcon}
-                          disabled={!selectedTplIds.size || busy}
-                          onClick={batchDuplicateTemplates}
-                        >
-                          {t.tplBatchDuplicate}{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
-                        </Button>
-                        <Button
-                          size="small"
-                          leadingVisual={UploadIcon}
-                          disabled={busy}
-                          onClick={() => document.getElementById("import-tpl-input")?.click()}
-                        >
-                          {t.tplImportJson}
-                        </Button>
-                        <input
-                          id="import-tpl-input"
-                          type="file"
-                          accept=".json,application/json"
-                          style={{ display: "none" }}
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) void importTemplatesFile(f);
-                            e.target.value = "";
-                          }}
-                        />
-                        <Button
-                          size="small"
-                          leadingVisual={DownloadIcon}
-                          disabled={!state.templates.length}
-                          onClick={exportSelectedTemplates}
-                        >
-                          {t.tplExportJson}
-                        </Button>
-                        <Button
-                          size="small"
-                          variant="danger"
-                          leadingVisual={TrashIcon}
-                          disabled={!selectedTplIds.size || busy}
-                          onClick={batchDeleteTemplates}
-                        >
-                          {t.tplBatchDelete}{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
-                        </Button>
-                      </Stack>
-                    </Stack>
-                  </div>
-
-                  {state.templates.length === 0 ? (
-                    <Stack align="center" gap="condensed" style={{ padding: "40px 16px" }}>
-                      <KeyIcon size={32} />
-                      <Heading as="h3" style={{ fontSize: "16px" }}>
-                        {t.tplEmptyTitle}
-                      </Heading>
-                      <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                        {t.tplEmptyDesc}
-                      </Text>
-                      <Button variant="primary" size="small" onClick={openCreateTemplate}>
-                        {t.tplNew}
-                      </Button>
-                    </Stack>
-                  ) : (
-                    state.templates.map((tpl) => {
-                      const app = state.apps.find((a) => a.id === tpl.app_id);
-                      const permEntries = Object.entries(tpl.permissions || {}).filter(([, v]) => Boolean(v));
-                      const checked = selectedTplIds.has(tpl.id);
-                      return (
-                        <div key={tpl.id} style={rowStyle}>
-                          <Stack direction="horizontal" align="start" justify="space-between" gap="normal" wrap="wrap">
-                            <Stack direction="horizontal" align="start" gap="condensed" style={{ flex: 1, minWidth: "260px" }}>
-                              <Checkbox
-                                aria-label={`Select ${tpl.name}`}
-                                checked={checked}
-                                onChange={(e) => {
-                                  const next = new Set(selectedTplIds);
-                                  if (e.target.checked) next.add(tpl.id);
-                                  else next.delete(tpl.id);
-                                  setSelectedTplIds(next);
-                                }}
-                              />
-                              <Stack gap="condensed">
-                                <Stack direction="horizontal" align="center" gap="condensed" wrap="wrap">
-                                  <Text weight="semibold" style={{ fontSize: "15px" }}>
-                                    {tpl.name}
-                                  </Text>
-                                  <Label variant="accent">{app?.name || t.tplUnboundApp}</Label>
-                                  <Label variant={tpl.expiry_mode === "natural" ? "secondary" : tpl.expiry_mode === "auto_revoke" ? "attention" : "done"}>
-                                    {tpl.expiry_mode === "natural"
-                                      ? t.tplModeNatural
-                                      : tpl.expiry_mode === "auto_revoke"
-                                        ? `${t.tplModeAutoRevoke} ${tpl.ttl_value}${tpl.ttl_unit[0]}`
-                                        : `${t.tplModeAutoRotate} ${tpl.ttl_value}${tpl.ttl_unit[0]} / ${tpl.rotate_interval_min}m`}
-                                  </Label>
-                                  <Label variant="secondary">
-                                    {tpl.repo_mode === "all"
-                                      ? t.tplAllRepos
-                                      : tpl.repo_mode === "manual"
-                                        ? t.tplRepoCount(tpl.repositories.length)
-                                        : tpl.repo_include_regex || "*"}
-                                  </Label>
-                                </Stack>
-                                {tpl.description && (
-                                  <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                                    {tpl.description}
-                                  </Text>
-                                )}
-                                <LabelGroup>
-                                  {permEntries.slice(0, 8).map(([k, v]) => (
-                                    <Label key={k} size="small">
-                                      {k}: {v}
-                                    </Label>
-                                  ))}
-                                  {permEntries.length > 8 && (
-                                    <Label size="small" variant="secondary">
-                                      +{permEntries.length - 8} more
-                                    </Label>
-                                  )}
-                                </LabelGroup>
-                              </Stack>
-                            </Stack>
-                            <Stack direction="horizontal" gap="condensed">
-                              <Button
-                                size="small"
-                                variant="primary"
-                                leadingVisual={KeyIcon}
-                                disabled={busy}
-                                onClick={() => generateSingleTemplate(tpl.id)}
-                              >
-                                {t.tplGenerate}
-                              </Button>
-                              <Button
-                                size="small"
-                                leadingVisual={DuplicateIcon}
-                                disabled={busy}
-                                onClick={() => duplicateSingleTemplate(tpl.id)}
-                              >
-                                {t.tplDuplicate}
-                              </Button>
-                              <Button size="small" onClick={() => openEditTemplate(tpl)}>
-                                {t.tplEdit}
-                              </Button>
-                            </Stack>
-                          </Stack>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </Stack>
-            )}
-
-            {/* ===================== TEMPLATE EDITOR ===================== */}
-            {nav === "templates" && showTplEditor && (
-              <Stack gap="normal">
-                <PageHeader>
-                  <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">
-                      {editingTplId ? `${t.tplEditTitle}: ${tplForm.name}` : t.tplNewTitle}
-                    </PageHeader.Title>
-                  </PageHeader.TitleArea>
-                  <PageHeader.Actions>
-                    <Button onClick={() => setShowTplEditor(false)}>{t.tplCancel}</Button>
-                    {editingTplId && (
-                      <Button disabled={busy || !tplForm.name.trim()} onClick={saveTemplateAsCopy}>
-                        {t.tplSaveAsCopy}
-                      </Button>
-                    )}
-                    <Button variant="primary" disabled={busy || !tplForm.name.trim()} onClick={saveTemplate}>
-                      {t.tplSave}
+                <div style={{ ...CARD_STYLE, display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", justifyContent: "space-between" }}>
+                  <Stack direction="horizontal" align="center" gap="condensed">
+                    <Checkbox
+                      checked={state.templates.length > 0 && selectedTplIds.length === state.templates.length}
+                      indeterminate={selectedTplIds.length > 0 && selectedTplIds.length < state.templates.length}
+                      onChange={(e) =>
+                        setSelectedTplIds(e.target.checked ? state.templates.map((x) => x.id) : [])
+                      }
+                    />
+                    <Text style={{ fontSize: 13, color: "var(--fgColor-muted)" }}>
+                      {selectedTplIds.length > 0
+                        ? t.tplSelectedCount(selectedTplIds.length, state.templates.length)
+                        : t.tplTotalCount(state.templates.length)}
+                    </Text>
+                  </Stack>
+                  <Stack direction="horizontal" gap="condensed" wrap="wrap">
+                    <Button size="small" variant="primary" leadingVisual={PlayIcon} disabled={busy || !selectedTplIds.length} onClick={handleBatchGenerate}>
+                      {t.tplBatchGenerate}
                     </Button>
-                  </PageHeader.Actions>
-                </PageHeader>
-
-                {/* Basic Info */}
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{t.tplSecGeneral}</Text>
-                  </div>
-                  <div style={{ padding: "16px" }}>
-                    <Stack gap="normal">
-                      <Stack direction="horizontal" gap="normal" wrap="wrap">
-                        <FormControl required style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>{t.tplFieldName}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={tplForm.name}
-                            onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })}
-                            placeholder={t.tplNamePlaceholder}
-                          />
-                        </FormControl>
-                        <FormControl required style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>{t.tplFieldApp}</FormControl.Label>
-                          <Select
-                            block
-                            value={tplForm.app_id}
-                            onChange={(e) => {
-                              const nextAppId = e.target.value;
-                              setTplForm({ ...tplForm, app_id: nextAppId });
-                              void loadAppGrantedPerms(nextAppId);
-                            }}
-                          >
-                            <Select.Option value="">{t.tplSelectApp}</Select.Option>
-                            {state.apps.map((a) => (
-                              <Select.Option key={a.id} value={a.id}>
-                                {a.name} · {a.client_id}
-                              </Select.Option>
-                            ))}
-                          </Select>
-                        </FormControl>
-                      </Stack>
-
-                      <FormControl>
-                        <FormControl.Label>{t.tplFieldDesc}</FormControl.Label>
-                        <TextInput
-                          block
-                          value={tplForm.description}
-                          onChange={(e) => setTplForm({ ...tplForm, description: e.target.value })}
-                          placeholder={t.tplDescPlaceholder}
-                        />
-                      </FormControl>
-
-                      <Stack direction="horizontal" gap="normal" wrap="wrap">
-                        <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>{t.tplFieldPattern}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={tplForm.naming_pattern}
-                            onChange={(e) => setTplForm({ ...tplForm, naming_pattern: e.target.value })}
-                            placeholder="{template}-{date}-{seq}"
-                          />
-                          <FormControl.Caption>
-                            {t.tplPatternCaption}
-                          </FormControl.Caption>
-                        </FormControl>
-                        <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>{t.tplFieldNameRegex}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={tplForm.name_regex}
-                            onChange={(e) => setTplForm({ ...tplForm, name_regex: e.target.value })}
-                            placeholder="^[a-z0-9-]+$"
-                          />
-                        </FormControl>
-                      </Stack>
-                    </Stack>
-                  </div>
-                </div>
-
-                {/* Configurable Expiration & Lifecycle */}
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Stack direction="horizontal" align="center" gap="condensed">
-                      <ClockIcon />
-                      <Text weight="semibold">{t.tplSecLifecycle}</Text>
-                    </Stack>
-                  </div>
-                  <div style={{ padding: "16px" }}>
-                    <Stack gap="normal">
-                      <Stack direction="horizontal" gap="normal" wrap="wrap">
-                        <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>{t.tplFieldExpiryMode}</FormControl.Label>
-                          <Select
-                            block
-                            value={tplForm.expiry_mode}
-                            onChange={(e) =>
-                              setTplForm({ ...tplForm, expiry_mode: e.target.value as TokenTemplate["expiry_mode"] })
-                            }
-                          >
-                            <Select.Option value="natural">{t.tplOptNatural}</Select.Option>
-                            <Select.Option value="auto_revoke">{t.tplOptAutoRevoke}</Select.Option>
-                            <Select.Option value="auto_rotate">{t.tplOptAutoRotate}</Select.Option>
-                          </Select>
-                        </FormControl>
-
-                        {tplForm.expiry_mode !== "natural" && (
-                          <>
-                            <FormControl style={{ width: "130px" }}>
-                              <FormControl.Label>{t.tplFieldDuration}</FormControl.Label>
-                              <TextInput
-                                block
-                                type="number"
-                                min={1}
-                                value={String(tplForm.ttl_value)}
-                                onChange={(e) => setTplForm({ ...tplForm, ttl_value: Math.max(1, Number(e.target.value) || 1) })}
-                              />
-                            </FormControl>
-                            <FormControl style={{ width: "140px" }}>
-                              <FormControl.Label>{t.tplFieldUnit}</FormControl.Label>
-                              <Select
-                                block
-                                value={tplForm.ttl_unit}
-                                onChange={(e) =>
-                                  setTplForm({ ...tplForm, ttl_unit: e.target.value as TokenTemplate["ttl_unit"] })
-                                }
-                              >
-                                <Select.Option value="seconds">{t.tplUnitSeconds}</Select.Option>
-                                <Select.Option value="minutes">{t.tplUnitMinutes}</Select.Option>
-                                <Select.Option value="hours">{t.tplUnitHours}</Select.Option>
-                              </Select>
-                            </FormControl>
-                          </>
-                        )}
-
-                        {tplForm.expiry_mode === "auto_rotate" && (
-                          <FormControl style={{ width: "170px" }}>
-                            <FormControl.Label>{t.tplFieldRotateMin}</FormControl.Label>
-                            <TextInput
-                              block
-                              type="number"
-                              min={1}
-                              max={55}
-                              value={String(tplForm.rotate_interval_min)}
-                              onChange={(e) =>
-                                setTplForm({
-                                  ...tplForm,
-                                  rotate_interval_min: Math.max(1, Math.min(55, Number(e.target.value) || 45)),
-                                })
-                              }
-                            />
-                          </FormControl>
-                        )}
-                      </Stack>
-
-                      <FormControl>
-                        <Checkbox
-                          checked={tplForm.revoke_previous}
-                          onChange={(e) => setTplForm({ ...tplForm, revoke_previous: e.target.checked })}
-                        />
-                        <FormControl.Label>{t.tplRevokePrevious}</FormControl.Label>
-                      </FormControl>
-                    </Stack>
-                  </div>
-                </div>
-
-                {/* Repository Access (Multi-select + Regex) */}
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                      <Stack direction="horizontal" align="center" gap="condensed">
-                        <RepoIcon />
-                        <Text weight="semibold">{t.tplSecRepos}</Text>
-                      </Stack>
-                      <Button size="small" leadingVisual={SyncIcon} onClick={loadRepos}>
-                        {t.tplRefreshRepos} {repos.length}
+                    <Button size="small" leadingVisual={DuplicateIcon} disabled={busy || !selectedTplIds.length} onClick={handleBatchDuplicate}>
+                      {t.tplBatchDuplicate}
+                    </Button>
+                    <Button size="small" leadingVisual={DownloadIcon} onClick={handleExportTemplates}>
+                      {t.tplExportJson}
+                    </Button>
+                    <label style={{ display: "inline-flex" }}>
+                      <input
+                        type="file"
+                        accept="application/json"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleImportTemplates(f);
+                          e.target.value = "";
+                        }}
+                      />
+                      <Button as="span" size="small" leadingVisual={UploadIcon}>
+                        {t.tplImportJson}
                       </Button>
-                    </Stack>
-                  </div>
-                  <div style={{ padding: "16px" }}>
-                    <Stack gap="normal">
-                      <FormControl>
-                        <FormControl.Label>{t.tplFieldRepoMode}</FormControl.Label>
-                        <Select
-                          block
-                          value={tplForm.repo_mode}
-                          onChange={(e) =>
-                            setTplForm({ ...tplForm, repo_mode: e.target.value as TokenTemplate["repo_mode"] })
-                          }
-                        >
-                          <Select.Option value="all">{t.tplRepoModeAll}</Select.Option>
-                          <Select.Option value="manual">{t.tplRepoModeManual}</Select.Option>
-                          <Select.Option value="regex">{t.tplRepoModeRegex}</Select.Option>
-                        </Select>
-                      </FormControl>
-
-                      {tplForm.repo_mode === "manual" && (
-                        <Stack gap="condensed">
-                          <Stack direction="horizontal" gap="condensed" wrap="wrap" align="center">
-                            <TextInput
-                              leadingVisual={SearchIcon}
-                              value={repoSearch}
-                              onChange={(e) => setRepoSearch(e.target.value)}
-                              placeholder={t.tplSearchRepos}
-                              style={{ flex: 1, minWidth: "200px" }}
-                            />
-                            <Button
-                              size="small"
-                              onClick={() =>
-                                setTplForm((p) => ({
-                                  ...p,
-                                  repositories: Array.from(new Set([...p.repositories, ...filteredRepos.map((r) => r.name)])),
-                                }))
-                              }
-                            >
-                              {t.tplSelectVisible} {filteredRepos.length}
-                            </Button>
-                            <Button
-                              size="small"
-                              onClick={() =>
-                                setTplForm((p) => {
-                                  const cur = new Set(p.repositories);
-                                  for (const r of filteredRepos) {
-                                    if (cur.has(r.name)) cur.delete(r.name);
-                                    else cur.add(r.name);
-                                  }
-                                  return { ...p, repositories: Array.from(cur) };
-                                })
-                              }
-                            >
-                              {t.tplInvert}
-                            </Button>
-                            <Button size="small" onClick={() => setTplForm((p) => ({ ...p, repositories: [] }))}>
-                              {t.tplClear} {tplForm.repositories.length}
-                            </Button>
-                          </Stack>
-
-                          {repos.length > 0 && (
-                            <div
-                              style={{
-                                maxHeight: "220px",
-                                overflowY: "auto",
-                                border: "1px solid var(--borderColor-default)",
-                                borderRadius: "var(--borderRadius-medium)",
-                              }}
-                            >
-                              {filteredRepos.map((r) => {
-                                const checked = tplForm.repositories.includes(r.name);
-                                return (
-                                  <div
-                                    key={r.full_name}
-                                    style={{
-                                      padding: "8px 12px",
-                                      borderBottom: "1px solid var(--borderColor-muted)",
-                                    }}
-                                  >
-                                    <Stack direction="horizontal" align="center" justify="space-between">
-                                      <Stack direction="horizontal" align="center" gap="condensed">
-                                        <Checkbox
-                                          aria-label={r.full_name}
-                                          checked={checked}
-                                          onChange={(e) => {
-                                            setTplForm((p) => ({
-                                              ...p,
-                                              repositories: e.target.checked
-                                                ? Array.from(new Set([...p.repositories, r.name]))
-                                                : p.repositories.filter((x) => x !== r.name),
-                                            }));
-                                          }}
-                                        />
-                                        <Text size="small" weight="semibold">
-                                          {r.full_name}
-                                        </Text>
-                                      </Stack>
-                                      <Stack direction="horizontal" gap="condensed">
-                                        <Label size="small" variant={r.private ? "attention" : "secondary"}>
-                                          {r.private ? t.tplPrivate : t.tplPublic}
-                                        </Label>
-                                        {r.archived && <Label size="small">{t.tplArchived}</Label>}
-                                        {r.fork && <Label size="small">{t.tplFork}</Label>}
-                                      </Stack>
-                                    </Stack>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          <FormControl>
-                            <FormControl.Label>{t.tplExtraRepos}</FormControl.Label>
-                            <TextInput
-                              block
-                              value={manualRepoText}
-                              onChange={(e) => setManualRepoText(e.target.value)}
-                              placeholder="repo-a, repo-b"
-                            />
-                          </FormControl>
-                        </Stack>
-                      )}
-
-                      {tplForm.repo_mode === "regex" && (
-                        <Stack gap="condensed">
-                          <Stack direction="horizontal" gap="normal" wrap="wrap">
-                            <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                              <FormControl.Label>{t.tplIncludeRegex}</FormControl.Label>
-                              <TextInput
-                                block
-                                value={tplForm.repo_include_regex}
-                                onChange={(e) => setTplForm({ ...tplForm, repo_include_regex: e.target.value })}
-                                placeholder="^ops-.*$"
-                              />
-                            </FormControl>
-                            <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                              <FormControl.Label>{t.tplExcludeRegex}</FormControl.Label>
-                              <TextInput
-                                block
-                                value={tplForm.repo_exclude_regex}
-                                onChange={(e) => setTplForm({ ...tplForm, repo_exclude_regex: e.target.value })}
-                                placeholder="-archive$"
-                              />
-                            </FormControl>
-                            <FormControl style={{ width: "160px" }}>
-                              <FormControl.Label>{t.tplVisibility}</FormControl.Label>
-                              <Select
-                                block
-                                value={tplForm.repo_visibility}
-                                onChange={(e) =>
-                                  setTplForm({ ...tplForm, repo_visibility: e.target.value as TokenTemplate["repo_visibility"] })
-                                }
-                              >
-                                <Select.Option value="all">{t.tplVisAll}</Select.Option>
-                                <Select.Option value="private">{t.tplVisPrivate}</Select.Option>
-                                <Select.Option value="public">{t.tplVisPublic}</Select.Option>
-                              </Select>
-                            </FormControl>
-                          </Stack>
-                          <Stack direction="horizontal" gap="normal" align="center" wrap="wrap">
-                            <FormControl>
-                              <Checkbox
-                                checked={tplForm.exclude_archived}
-                                onChange={(e) => setTplForm({ ...tplForm, exclude_archived: e.target.checked })}
-                              />
-                              <FormControl.Label>{t.tplExcludeArchived}</FormControl.Label>
-                            </FormControl>
-                            <FormControl>
-                              <Checkbox
-                                checked={tplForm.exclude_forks}
-                                onChange={(e) => setTplForm({ ...tplForm, exclude_forks: e.target.checked })}
-                              />
-                              <FormControl.Label>{t.tplExcludeForks}</FormControl.Label>
-                            </FormControl>
-                            <Button size="small" onClick={previewRegexRepos} disabled={busy}>
-                              {t.tplPreviewMatches}
-                            </Button>
-                          </Stack>
-                          {regexPreview && (
-                            <LabelGroup>
-                              <Label variant="accent">{t.tplMatchedCount(regexPreview.length)}</Label>
-                              {regexPreview.map((name) => (
-                                <Label key={name}>{name}</Label>
-                              ))}
-                            </LabelGroup>
-                          )}
-                        </Stack>
-                      )}
-                    </Stack>
-                  </div>
+                    </label>
+                    <Button size="small" variant="danger" leadingVisual={TrashIcon} disabled={busy || !selectedTplIds.length} onClick={handleBatchDeleteTemplates}>
+                      {t.tplBatchDelete}
+                    </Button>
+                  </Stack>
                 </div>
 
-                {/* Permissions Matrix with Multi-Select Batch Setter */}
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Stack gap="condensed">
-                      <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                        <Stack direction="horizontal" align="center" gap="condensed">
-                          <ShieldCheckIcon />
-                          <Text weight="semibold">
-                            {t.tplSecPerms} {Object.values(tplForm.permissions).filter(Boolean).length}/{GITHUB_PERMISSIONS.length}
-                          </Text>
-                          {grantedLoading && <Spinner size="small" />}
-                          {!grantedLoading && appGrantedPerms && (
-                            <Label size="small" variant="success">
-                              {t.tplAppGranted(Object.keys(appGrantedPerms).length)}
-                            </Label>
-                          )}
-                        </Stack>
-                        <ButtonGroup>
-                          <Button size="small" variant="primary" onClick={() => applyPermPreset("max")}>{t.tplPresetMax}</Button>
-                          <Button size="small" onClick={() => applyPermPreset("readonly")}>{t.tplPresetReadonly}</Button>
-                          <Button size="small" onClick={() => applyPermPreset("readwrite")}>{t.tplPresetWrite}</Button>
-                          <Button size="small" onClick={() => applyPermPreset("ci")}>{t.tplPresetCi}</Button>
-                          <Button size="small" variant="danger" onClick={() => applyPermPreset("clear")}>{t.tplPresetClear}</Button>
-                        </ButtonGroup>
-                      </Stack>
-
-                      <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                        <Stack direction="horizontal" align="center" gap="condensed" wrap="wrap">
-                          <Checkbox
-                            aria-label="Select all visible permissions"
-                            checked={allVisiblePermsSelected}
-                            onChange={(e) => {
-                              const next = new Set(selectedPermKeys);
-                              for (const p of filteredPerms) {
-                                if (e.target.checked) next.add(p.key);
-                                else next.delete(p.key);
-                              }
-                              setSelectedPermKeys(next);
-                            }}
-                          />
-                          <Text size="small">{t.tplBatchLabel(selectedPermKeys.size)}</Text>
-                          <ButtonGroup>
-                            <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("read")}>
-                              {t.tplLevelRead}
-                            </Button>
-                            <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("write")}>
-                              {t.tplLevelWrite}
-                            </Button>
-                            <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("admin")}>
-                              {t.tplLevelMax}
-                            </Button>
-                            <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("")}>
-                              {t.tplLevelClear}
-                            </Button>
-                          </ButtonGroup>
-                        </Stack>
-
-                        <Stack direction="horizontal" align="center" gap="condensed">
-                          <Select
-                            size="small"
-                            value={permGroup}
-                            onChange={(e) => setPermGroup(e.target.value as typeof permGroup)}
-                          >
-                            <Select.Option value="all">{t.tplGroupAll} 40</Select.Option>
-                            <Select.Option value="repository">{t.tplGroupRepo} 31</Select.Option>
-                            <Select.Option value="organization">{t.tplGroupOrg} 9</Select.Option>
-                          </Select>
-                          <TextInput
-                            size="small"
-                            leadingVisual={SearchIcon}
-                            value={permSearch}
-                            onChange={(e) => setPermSearch(e.target.value)}
-                            placeholder={t.tplSearchPerms}
-                          />
-                        </Stack>
-                      </Stack>
-                    </Stack>
+                {state.templates.length === 0 ? (
+                  <div style={{ ...CARD_STYLE, textAlign: "center", padding: 40 }}>
+                    <Heading as="h3" style={{ fontSize: 16, marginBottom: 8 }}>{t.tplEmptyTitle}</Heading>
+                    <GuideText>{t.tplEmptyDesc}</GuideText>
                   </div>
+                ) : (
+                  <Stack direction="vertical" gap="condensed">
+                    {state.templates.map((tpl) => {
+                      const app = appById.get(tpl.app_id);
+                      const permEntries = Object.entries(tpl.permissions || {}).filter(([, v]) => Boolean(v));
+                      const modeText =
+                        tpl.expiry_mode === "proxy_lease"
+                          ? tpl.expiry_target === "calendar" && tpl.expires_on
+                            ? `${t.tplModeProxy} · ${t.tplCalendarTag(formatLocalDateTime(tpl.expires_on, locale))}`
+                            : `${t.tplModeProxy} · ${tpl.ttl_value} ${formatUnit(tpl.ttl_unit, locale)}`
+                          : tpl.expiry_mode === "auto_revoke"
+                          ? `${t.tplModeAutoRevoke} · ${tpl.ttl_value} ${formatUnit(tpl.ttl_unit, locale)}`
+                          : t.tplModeNatural;
 
-                  <div style={{ maxHeight: "420px", overflowY: "auto" }}>
-                    {filteredPerms.map((p) => {
-                      const val = tplForm.permissions[p.key] || "";
-                      const checked = selectedPermKeys.has(p.key);
-                      const effMax = getEffectiveMax(p.key);
-                      const allowedLevels = effMax
-                        ? p.levels.filter((lv) => PERM_RANK[lv] <= PERM_RANK[effMax])
-                        : [];
-                      const displayVal = val && effMax ? clampLevel(val, effMax) : "";
                       return (
-                        <div key={p.key} style={rowStyle}>
-                          <Stack direction="horizontal" align="center" justify="space-between" gap="normal">
-                            <Stack direction="horizontal" align="start" gap="condensed" style={{ flex: 1 }}>
-                              <Checkbox
-                                aria-label={`Select permission ${p.label}`}
-                                checked={checked}
-                                onChange={(e) => {
-                                  const next = new Set(selectedPermKeys);
-                                  if (e.target.checked) next.add(p.key);
-                                  else next.delete(p.key);
-                                  setSelectedPermKeys(next);
-                                }}
-                              />
-                              <Stack gap="none">
-                                <Stack direction="horizontal" align="center" gap="condensed">
-                                  <Text size="small" weight="semibold">
-                                    {locale === "zh" ? (PERM_LABELS_ZH[p.key] || p.label) : p.label}
-                                  </Text>
-                                  <Label size="small" variant="secondary">
-                                    {p.group}
-                                  </Label>
-                                  {appGrantedPerms && (
-                                    <Label size="small" variant={effMax ? "accent" : "secondary"}>
-                                      {effMax ? t.tplMaxBadge(effMax) : t.tplUnavailable}
-                                    </Label>
-                                  )}
-                                  {val && (
-                                    <Label size="small" variant={displayVal === "admin" ? "danger" : displayVal === "write" ? "attention" : "success"}>
-                                      {displayVal || t.tplOmitted}
-                                    </Label>
-                                  )}
-                                </Stack>
-                                <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                                  {p.desc}
-                                </Text>
+                        <div key={tpl.id} style={CARD_STYLE}>
+                          <Stack direction="vertical" gap="condensed">
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+                              <Stack direction="horizontal" align="center" gap="condensed">
+                                <Checkbox
+                                  checked={selectedTplIds.includes(tpl.id)}
+                                  onChange={(e) =>
+                                    setSelectedTplIds((prev) =>
+                                      e.target.checked ? [...prev, tpl.id] : prev.filter((x) => x !== tpl.id)
+                                    )
+                                  }
+                                />
+                                <Heading as="h3" style={{ fontSize: 16 }}>{tpl.name}</Heading>
+                                <Label variant={tpl.expiry_mode === "proxy_lease" ? "accent" : "secondary"}>{modeText}</Label>
+                                <Label variant="secondary">{app ? app.name : t.tplUnboundApp}</Label>
+                                <Label variant="secondary">
+                                  {tpl.repo_mode === "all"
+                                    ? t.tplAllRepos
+                                    : tpl.repo_mode === "manual"
+                                    ? t.tplRepoCount(tpl.repositories.length)
+                                    : t.tplRepoModeRegex}
+                                </Label>
                               </Stack>
-                            </Stack>
-                            <Select
-                              size="small"
-                              aria-label={`${p.label} access`}
-                              disabled={!allowedLevels.length}
-                              value={displayVal}
-                              onChange={(e) => {
-                                const level = e.target.value as PermissionLevel;
-                                setTplForm((prev) => {
-                                  const next = { ...prev.permissions };
-                                  if (!level) delete next[p.key];
-                                  else next[p.key] = level;
-                                  return { ...prev, permissions: next };
-                                });
-                              }}
-                            >
-                              <Select.Option value="">{t.tplLevelNone}</Select.Option>
-                              {allowedLevels.includes("read") && <Select.Option value="read">{t.tplLevelRead}</Select.Option>}
-                              {allowedLevels.includes("write") && <Select.Option value="write">{t.tplLevelWrite}</Select.Option>}
-                              {allowedLevels.includes("admin") && <Select.Option value="admin">{t.tplLevelAdmin}</Select.Option>}
-                            </Select>
+                              <Stack direction="horizontal" gap="condensed">
+                                <Button size="small" variant="primary" leadingVisual={PlayIcon} disabled={busy} onClick={() => handleGenerateToken(tpl.id)}>
+                                  {t.tplGenerate}
+                                </Button>
+                                <Button size="small" leadingVisual={DuplicateIcon} disabled={busy} onClick={() => handleDuplicateTemplate(tpl.id)}>
+                                  {t.tplDuplicate}
+                                </Button>
+                                <Button size="small" onClick={() => openTemplateEditor(tpl)}>
+                                  {t.tplEdit}
+                                </Button>
+                              </Stack>
+                            </div>
+                            {tpl.description && <GuideText>{tpl.description}</GuideText>}
+                            <LabelGroup>
+                              {permEntries.slice(0, 8).map(([k, v]) => (
+                                <Label key={k} variant="secondary">
+                                  {locale === "zh" ? PERM_LABELS_ZH[k] || k : k} · {formatLevel(v, locale)}
+                                </Label>
+                              ))}
+                              {permEntries.length > 8 && <Label variant="secondary">{t.tplMoreCount(permEntries.length - 8)}</Label>}
+                            </LabelGroup>
                           </Stack>
                         </div>
                       );
                     })}
-                  </div>
+                  </Stack>
+                )}
+              </Stack>
+            )}
 
-                  <div style={{ padding: "12px 16px", backgroundColor: "var(--bgColor-muted)" }}>
+            {/* ================= TEMPLATE EDITOR ================= */}
+            {tab === "templates" && editingTpl && (
+              <Stack direction="vertical" gap="normal">
+                <PageHeader>
+                  <PageHeader.TitleArea>
+                    <PageHeader.Title>{editingTpl.id ? t.tplEditTitle : t.tplNewTitle}</PageHeader.Title>
+                  </PageHeader.TitleArea>
+                  <PageHeader.Actions>
+                    <Stack direction="horizontal" gap="condensed">
+                      <Button onClick={() => setEditingTpl(null)}>{t.tplCancel}</Button>
+                      {editingTpl.id && (
+                        <Button disabled={busy} onClick={() => handleSaveTemplate(true)}>
+                          {t.tplSaveAsCopy}
+                        </Button>
+                      )}
+                      <Button variant="primary" disabled={busy || !editingTpl.name.trim() || !editingTpl.app_id} onClick={() => handleSaveTemplate(false)}>
+                        {t.tplSave}
+                      </Button>
+                    </Stack>
+                  </PageHeader.Actions>
+                </PageHeader>
+
+                {/* Section 1: General */}
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div>
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.tplSecGeneral}</Heading>
+                      <GuideText>{t.tplGuideGeneral}</GuideText>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12 }}>
+                      <FormControl required>
+                        <FormControl.Label>{t.tplFieldName}</FormControl.Label>
+                        <TextInput
+                          block
+                          placeholder={t.tplNamePlaceholder}
+                          value={editingTpl.name}
+                          onChange={(e) => setEditingTpl({ ...editingTpl, name: e.target.value })}
+                        />
+                      </FormControl>
+                      <FormControl required>
+                        <FormControl.Label>{t.tplFieldApp}</FormControl.Label>
+                        <Select
+                          block
+                          value={editingTpl.app_id}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            setEditingTpl({ ...editingTpl, app_id: nextId });
+                            loadAppContext(nextId);
+                          }}
+                        >
+                          <Select.Option value="">{t.tplSelectApp}</Select.Option>
+                          {state.apps.map((a) => (
+                            <Select.Option key={a.id} value={a.id}>
+                              {a.name}
+                            </Select.Option>
+                          ))}
+                        </Select>
+                      </FormControl>
+                    </div>
                     <FormControl>
-                      <FormControl.Label>{t.tplCustomPermsJson}</FormControl.Label>
+                      <FormControl.Label>{t.tplFieldDesc}</FormControl.Label>
                       <TextInput
                         block
-                        size="small"
-                        value={customPermJson}
-                        onChange={(e) => setCustomPermJson(e.target.value)}
-                        placeholder='例如: {"actions_variables": "write"}'
+                        placeholder={t.tplDescPlaceholder}
+                        value={editingTpl.description}
+                        onChange={(e) => setEditingTpl({ ...editingTpl, description: e.target.value })}
                       />
                     </FormControl>
-                  </div>
-                </div>
-              </Stack>
-            )}
-
-            {/* ===================== ACTIVE TOKENS VIEW ===================== */}
-            {nav === "tokens" && (
-              <Stack gap="normal">
-                <PageHeader>
-                  <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">{t.tokensTitle}</PageHeader.Title>
-                  </PageHeader.TitleArea>
-                  <PageHeader.Actions>
-                    <Button leadingVisual={SyncIcon} onClick={refreshState}>
-                      {t.tokensRefresh}
-                    </Button>
-                  </PageHeader.Actions>
-                </PageHeader>
-
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                      <Stack direction="horizontal" align="center" gap="condensed">
-                        <Checkbox
-                          aria-label="Select all active tokens"
-                          checked={allActiveTokensSelected}
-                          onChange={(e) => {
-                            if (e.target.checked) setSelectedTokenIds(new Set(activeTokens.map((t) => t.id)));
-                            else setSelectedTokenIds(new Set());
-                          }}
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12 }}>
+                      <FormControl>
+                        <FormControl.Label>{t.tplFieldPattern}</FormControl.Label>
+                        <TextInput
+                          block
+                          value={editingTpl.naming_pattern}
+                          onChange={(e) => setEditingTpl({ ...editingTpl, naming_pattern: e.target.value })}
                         />
-                        <Text size="small" weight="semibold">
-                          {t.tokensSummary(activeTokens.length, state.issued_tokens.length)}
-                        </Text>
-                      </Stack>
-                      <Stack direction="horizontal" gap="condensed">
-                        <Button
-                          size="small"
-                          leadingVisual={CopyIcon}
-                          disabled={!state.issued_tokens.length}
-                          onClick={() => {
-                            const list = selectedTokenIds.size
-                              ? state.issued_tokens.filter((t) => selectedTokenIds.has(t.id))
-                              : activeTokens;
-                            void copyText(JSON.stringify(list, null, 2), "tokens-json");
-                          }}
-                        >
-                          {t.tokensCopyJson}
-                        </Button>
-                        <Button
-                          size="small"
-                          variant="danger"
-                          leadingVisual={TrashIcon}
-                          disabled={!selectedTokenIds.size || busy}
-                          onClick={batchRevokeTokens}
-                        >
-                          {t.tokensBatchRevoke}{selectedTokenIds.size ? ` ${selectedTokenIds.size}` : ""}
-                        </Button>
-                      </Stack>
-                    </Stack>
-                  </div>
-
-                  {state.issued_tokens.length === 0 ? (
-                    <Stack align="center" gap="condensed" style={{ padding: "40px 16px" }}>
-                      <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                        {t.tokensEmpty}
-                      </Text>
-                    </Stack>
-                  ) : (
-                    state.issued_tokens.map((tok) => (
-                      <div key={tok.id} style={rowStyle}>
-                        <Stack gap="condensed">
-                          <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                            <Stack direction="horizontal" align="center" gap="condensed">
-                              <Checkbox
-                                aria-label={`Select token ${tok.batch_name}`}
-                                disabled={tok.revoked}
-                                checked={selectedTokenIds.has(tok.id)}
-                                onChange={(e) => {
-                                  const next = new Set(selectedTokenIds);
-                                  if (e.target.checked) next.add(tok.id);
-                                  else next.delete(tok.id);
-                                  setSelectedTokenIds(next);
-                                }}
-                              />
-                              <Text weight="semibold">{tok.batch_name}</Text>
-                              <Label variant={tok.revoked ? "danger" : "success"}>
-                                {tok.revoked ? t.tokensRevoked : t.tokensActive}
-                              </Label>
-                              <Label variant="secondary">{tok.template_name}</Label>
-                              <Label variant="secondary">{tok.trigger}</Label>
-                              {tok.clamped_count ? <Label variant="attention">{t.tokensClamped(tok.clamped_count)}</Label> : null}
-                            </Stack>
-                            <Stack direction="horizontal" gap="condensed" wrap="wrap">
-                              <ButtonGroup>
-                                <Button
-                                  size="small"
-                                  leadingVisual={copiedId === `${tok.id}-raw` ? CheckIcon : CopyIcon}
-                                  onClick={() => copyText(tok.token, `${tok.id}-raw`)}
-                                >
-                                  {t.tokensCopyRaw}
-                                </Button>
-                                <Button
-                                  size="small"
-                                  onClick={() => copyText(`x-access-token:${tok.token}`, `${tok.id}-git`)}
-                                >
-                                  Git HTTPS
-                                </Button>
-                                <Button
-                                  size="small"
-                                  onClick={() => copyText(`export GH_TOKEN="${tok.token}"`, `${tok.id}-env`)}
-                                >
-                                  export GH_TOKEN
-                                </Button>
-                              </ButtonGroup>
-                              {!tok.revoked && (
-                                <Button
-                                  size="small"
-                                  variant="danger"
-                                  disabled={busy}
-                                  onClick={() => revokeSingleToken(tok)}
-                                >
-                                  {t.tokensRevoke}
-                                </Button>
-                              )}
-                            </Stack>
-                          </Stack>
-
-                          <Text size="small" style={{ fontFamily: "var(--fontStack-monospace)", color: "var(--fgColor-muted)" }}>
-                            {tok.token.slice(0, 18)}••••••••••••••••••••{tok.token.slice(-6)} · {t.tokensIssuedAt}: {tok.issued_at} · {t.tokensExpiresAt}: {tok.expires_at}
-                            {tok.auto_revoke_at ? ` · ${t.tokensAutoRevokeAt}: ${tok.auto_revoke_at}` : ""}
-                          </Text>
-
-                          <LabelGroup>
-                            {tok.repositories.length > 0 ? (
-                              tok.repositories.slice(0, 6).map((r) => (
-                                <Label key={r} size="small" variant="accent">
-                                  {r}
-                                </Label>
-                              ))
-                            ) : (
-                              <Label size="small" variant="secondary">
-                                {t.tplAllRepos}
-                              </Label>
-                            )}
-                            {Object.entries(tok.permissions || {}).slice(0, 6).map(([k, v]) => (
-                              <Label key={k} size="small">
-                                {k}:{v}
-                              </Label>
-                            ))}
-                          </LabelGroup>
-                        </Stack>
-                      </div>
-                    ))
-                  )}
+                        <FormControl.Caption>
+                          <GuideText>{t.tplPatternCaption}</GuideText>
+                        </FormControl.Caption>
+                      </FormControl>
+                      <FormControl>
+                        <FormControl.Label>{t.tplFieldNameRegex}</FormControl.Label>
+                        <TextInput
+                          block
+                          value={editingTpl.name_regex}
+                          onChange={(e) => setEditingTpl({ ...editingTpl, name_regex: e.target.value })}
+                        />
+                        <FormControl.Caption>
+                          <GuideText>{t.tplNameRegexCaption}</GuideText>
+                        </FormControl.Caption>
+                      </FormControl>
+                    </div>
+                  </Stack>
                 </div>
-              </Stack>
-            )}
 
-            {/* ===================== AUTOMATIONS VIEW ===================== */}
-            {nav === "automations" && (
-              <Stack gap="normal">
-                <PageHeader>
-                  <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">{t.autoTitle}</PageHeader.Title>
-                  </PageHeader.TitleArea>
-                  <PageHeader.Actions>
-                    <Button
-                      variant="primary"
-                      leadingVisual={PlayIcon}
-                      disabled={busy || !state.automations.some((j) => j.enabled)}
-                      onClick={runAllJobs}
-                    >
-                      {t.autoRunAll}
-                    </Button>
-                  </PageHeader.Actions>
-                </PageHeader>
+                {/* Section 2: Lifecycle & Expiry */}
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div>
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.tplSecLifecycle}</Heading>
+                      <GuideText>{t.tplGuideLifecycle}</GuideText>
+                    </div>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{t.autoCreateCard}</Text>
-                  </div>
-                  <div style={{ padding: "16px" }}>
-                    <Stack gap="normal">
-                      <Stack direction="horizontal" gap="normal" wrap="wrap">
-                        <FormControl required style={{ flex: 1, minWidth: "180px" }}>
-                          <FormControl.Label>{t.autoFieldName}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={jobForm.name}
-                            onChange={(e) => setJobForm({ ...jobForm, name: e.target.value })}
-                            placeholder="例如: daily-ci-token"
-                          />
-                        </FormControl>
-                        <FormControl required style={{ flex: 1, minWidth: "180px" }}>
-                          <FormControl.Label>{t.autoFieldTemplate}</FormControl.Label>
-                          <Select
-                            block
-                            value={jobForm.template_id}
-                            onChange={(e) => setJobForm({ ...jobForm, template_id: e.target.value })}
-                          >
-                            <Select.Option value="">{t.autoSelectTemplate}</Select.Option>
-                            {state.templates.map((t) => (
-                              <Select.Option key={t.id} value={t.id}>
-                                {t.name}
-                              </Select.Option>
-                            ))}
-                          </Select>
-                        </FormControl>
-                        <FormControl style={{ width: "150px" }}>
-                          <FormControl.Label>{t.autoFieldTrigger}</FormControl.Label>
-                          <Select
-                            block
-                            value={jobForm.trigger_type}
-                            onChange={(e) =>
-                              setJobForm({ ...jobForm, trigger_type: e.target.value as AutomationJob["trigger_type"] })
+                    <FormControl>
+                      <FormControl.Label>{t.tplFieldExpiryMode}</FormControl.Label>
+                      <Select
+                        block
+                        value={editingTpl.expiry_mode}
+                        onChange={(e) => {
+                          const mode = e.target.value as ExpiryMode;
+                          if (mode === "auto_revoke") {
+                            setEditingTpl({
+                              ...editingTpl,
+                              expiry_mode: mode,
+                              expiry_target: "duration",
+                              ttl_unit: editingTpl.ttl_unit === "seconds" ? "seconds" : "minutes",
+                              ttl_value: editingTpl.ttl_unit === "seconds" ? Math.min(3540, editingTpl.ttl_value) : Math.min(59, Math.max(1, editingTpl.ttl_value)),
+                            });
+                          } else {
+                            setEditingTpl({ ...editingTpl, expiry_mode: mode });
+                          }
+                        }}
+                      >
+                        <Select.Option value="proxy_lease">{t.tplOptProxy}</Select.Option>
+                        <Select.Option value="natural">{t.tplOptNatural}</Select.Option>
+                        <Select.Option value="auto_revoke">{t.tplOptAutoRevoke}</Select.Option>
+                      </Select>
+                    </FormControl>
+
+                    <div style={SUBCARD_STYLE}>
+                      <GuideText>
+                        {editingTpl.expiry_mode === "proxy_lease"
+                          ? t.tplModeExplainProxy
+                          : editingTpl.expiry_mode === "natural"
+                          ? t.tplModeExplainNatural
+                          : t.tplModeExplainAutoRevoke}
+                      </GuideText>
+                    </div>
+
+                    {editingTpl.expiry_mode === "proxy_lease" && (
+                      <Stack direction="vertical" gap="normal">
+                        <div>
+                          <Text style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                            {t.tplFieldExpiryTarget}
+                          </Text>
+                          <SegmentedControl
+                            aria-label={t.tplFieldExpiryTarget}
+                            onChange={(idx) =>
+                              setEditingTpl({
+                                ...editingTpl,
+                                expiry_target: (idx === 0 ? "duration" : "calendar") as ExpiryTarget,
+                              })
                             }
                           >
-                            <Select.Option value="interval">{t.autoTrigInterval}</Select.Option>
-                            <Select.Option value="daily">{t.autoTrigDaily}</Select.Option>
-                            <Select.Option value="weekly">{t.autoTrigWeekly}</Select.Option>
-                          </Select>
-                        </FormControl>
-                        {jobForm.trigger_type === "interval" ? (
-                          <>
-                            <FormControl style={{ width: "100px" }}>
-                              <FormControl.Label>{t.autoFieldEvery}</FormControl.Label>
-                              <TextInput
-                                block
-                                type="number"
-                                min={1}
-                                value={String(jobForm.interval_value)}
-                                onChange={(e) => setJobForm({ ...jobForm, interval_value: Number(e.target.value) || 60 })}
-                              />
-                            </FormControl>
-                            <FormControl style={{ width: "120px" }}>
-                              <FormControl.Label>{t.autoFieldUnit}</FormControl.Label>
-                              <Select
-                                block
-                                value={jobForm.interval_unit}
-                                onChange={(e) =>
-                                  setJobForm({ ...jobForm, interval_unit: e.target.value as AutomationJob["interval_unit"] })
-                                }
-                              >
-                                <Select.Option value="minutes">{t.autoUnitMin}</Select.Option>
-                                <Select.Option value="hours">{t.autoUnitHour}</Select.Option>
-                                <Select.Option value="days">{t.autoUnitDay}</Select.Option>
-                              </Select>
-                            </FormControl>
-                          </>
+                            <SegmentedControl.Button selected={editingTpl.expiry_target !== "calendar"}>
+                              {t.tplTargetDuration}
+                            </SegmentedControl.Button>
+                            <SegmentedControl.Button selected={editingTpl.expiry_target === "calendar"}>
+                              {t.tplTargetCalendar}
+                            </SegmentedControl.Button>
+                          </SegmentedControl>
+                        </div>
+
+                        {editingTpl.expiry_target !== "calendar" ? (
+                          <Stack direction="vertical" gap="condensed">
+                            <div style={{ display: "grid", gridTemplateColumns: "180px 180px", gap: 12 }}>
+                              <FormControl>
+                                <FormControl.Label>{t.tplFieldDuration}</FormControl.Label>
+                                <TextInput
+                                  block
+                                  type="number"
+                                  min={1}
+                                  value={String(editingTpl.ttl_value)}
+                                  onChange={(e) =>
+                                    setEditingTpl({ ...editingTpl, ttl_value: Math.max(1, Number(e.target.value) || 1) })
+                                  }
+                                />
+                              </FormControl>
+                              <FormControl>
+                                <FormControl.Label>{t.tplFieldUnit}</FormControl.Label>
+                                <Select
+                                  block
+                                  value={editingTpl.ttl_unit}
+                                  onChange={(e) =>
+                                    setEditingTpl({ ...editingTpl, ttl_unit: e.target.value as TtlUnit })
+                                  }
+                                >
+                                  <Select.Option value="minutes">{t.tplUnitMinutes}</Select.Option>
+                                  <Select.Option value="hours">{t.tplUnitHours}</Select.Option>
+                                  <Select.Option value="days">{t.tplUnitDays}</Select.Option>
+                                </Select>
+                              </FormControl>
+                            </div>
+                            <div>
+                              <GuideText style={{ marginBottom: 6 }}>{t.tplQuickDurations}</GuideText>
+                              <ButtonGroup>
+                                {[
+                                  { v: 12, u: "hours" as TtlUnit, label: `12 ${t.tplUnitHours}` },
+                                  { v: 24, u: "hours" as TtlUnit, label: `24 ${t.tplUnitHours}` },
+                                  { v: 48, u: "hours" as TtlUnit, label: `48 ${t.tplUnitHours}` },
+                                  { v: 7, u: "days" as TtlUnit, label: `7 ${t.tplUnitDays}` },
+                                  { v: 14, u: "days" as TtlUnit, label: `14 ${t.tplUnitDays}` },
+                                  { v: 30, u: "days" as TtlUnit, label: `30 ${t.tplUnitDays}` },
+                                  { v: 90, u: "days" as TtlUnit, label: `90 ${t.tplUnitDays}` },
+                                ].map((p) => (
+                                  <Button
+                                    key={p.label}
+                                    size="small"
+                                    onClick={() => setEditingTpl({ ...editingTpl, ttl_value: p.v, ttl_unit: p.u })}
+                                  >
+                                    {p.label}
+                                  </Button>
+                                ))}
+                              </ButtonGroup>
+                            </div>
+                          </Stack>
                         ) : (
-                          <FormControl style={{ width: "130px" }}>
-                            <FormControl.Label>{t.autoFieldTime}</FormControl.Label>
-                            <TextInput
-                              block
-                              value={jobForm.time_of_day}
-                              onChange={(e) => setJobForm({ ...jobForm, time_of_day: e.target.value })}
-                            />
-                          </FormControl>
+                          <Stack direction="vertical" gap="condensed">
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                              <div>
+                                <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                                  {t.tplFieldCalDate}
+                                </label>
+                                <input
+                                  type="date"
+                                  min={toLocalDateStr(new Date())}
+                                  value={calDate}
+                                  onChange={(e) => setCalDate(e.target.value)}
+                                  style={NATIVE_INPUT_STYLE}
+                                />
+                              </div>
+                              <div>
+                                <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                                  {t.tplFieldCalTime}
+                                </label>
+                                <input
+                                  type="time"
+                                  value={calTime}
+                                  onChange={(e) => setCalTime(e.target.value)}
+                                  style={NATIVE_INPUT_STYLE}
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <GuideText style={{ marginBottom: 6 }}>{t.tplQuickCalendar}</GuideText>
+                              <ButtonGroup>
+                                <Button size="small" onClick={() => applyQuickCalendarDays(1)}>{t.tplCalPlus1d}</Button>
+                                <Button size="small" onClick={() => applyQuickCalendarDays(2)}>{t.tplCalPlus2d}</Button>
+                                <Button size="small" onClick={() => applyQuickCalendarDays(7)}>{t.tplCalPlus7d}</Button>
+                                <Button size="small" onClick={() => applyQuickCalendarDays(14)}>{t.tplCalPlus14d}</Button>
+                                <Button size="small" onClick={() => applyQuickCalendarDays(30)}>{t.tplCalPlus30d}</Button>
+                                <Button size="small" onClick={() => applyQuickCalendarDays(90)}>{t.tplCalPlus90d}</Button>
+                              </ButtonGroup>
+                            </div>
+                            <GuideText style={{ color: calendarPreviewText.valid ? "var(--fgColor-accent)" : "var(--fgColor-danger)" }}>
+                              {calendarPreviewText.text}
+                            </GuideText>
+                          </Stack>
                         )}
                       </Stack>
-                      <Stack direction="horizontal" justify="end">
-                        <Button variant="primary" leadingVisual={PlusIcon} disabled={busy || !jobForm.name || !jobForm.template_id} onClick={createJob}>
-                          {t.autoAdd}
-                        </Button>
+                    )}
+
+                    {editingTpl.expiry_mode === "auto_revoke" && (
+                      <Stack direction="vertical" gap="condensed">
+                        <div style={{ display: "grid", gridTemplateColumns: "180px 180px", gap: 12 }}>
+                          <FormControl>
+                            <FormControl.Label>{t.tplFieldDuration}</FormControl.Label>
+                            <TextInput
+                              block
+                              type="number"
+                              min={1}
+                              max={editingTpl.ttl_unit === "seconds" ? 3540 : 59}
+                              value={String(editingTpl.ttl_value)}
+                              onChange={(e) => {
+                                const cap = editingTpl.ttl_unit === "seconds" ? 3540 : 59;
+                                setEditingTpl({
+                                  ...editingTpl,
+                                  ttl_value: Math.max(1, Math.min(cap, Number(e.target.value) || 1)),
+                                });
+                              }}
+                            />
+                          </FormControl>
+                          <FormControl>
+                            <FormControl.Label>{t.tplFieldUnit}</FormControl.Label>
+                            <Select
+                              block
+                              value={editingTpl.ttl_unit === "seconds" ? "seconds" : "minutes"}
+                              onChange={(e) => {
+                                const unit = e.target.value as TtlUnit;
+                                const cap = unit === "seconds" ? 3540 : 59;
+                                setEditingTpl({
+                                  ...editingTpl,
+                                  ttl_unit: unit,
+                                  ttl_value: Math.min(cap, editingTpl.ttl_value),
+                                });
+                              }}
+                            >
+                              <Select.Option value="seconds">{t.tplUnitSeconds}</Select.Option>
+                              <Select.Option value="minutes">{t.tplUnitMinutes}</Select.Option>
+                            </Select>
+                          </FormControl>
+                        </div>
+                        <GuideText>{t.tplAutoRevokeLimitHint}</GuideText>
                       </Stack>
-                    </Stack>
-                  </div>
+                    )}
+
+                    <FormControl>
+                      <Checkbox
+                        checked={editingTpl.revoke_previous}
+                        onChange={(e) => setEditingTpl({ ...editingTpl, revoke_previous: e.target.checked })}
+                      />
+                      <FormControl.Label>{t.tplRevokePrevious}</FormControl.Label>
+                      <FormControl.Caption>
+                        <GuideText>{t.tplRevokePreviousGuide}</GuideText>
+                      </FormControl.Caption>
+                    </FormControl>
+                  </Stack>
                 </div>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{t.autoListTitle(state.automations.length)}</Text>
-                  </div>
-                  {state.automations.length === 0 ? (
-                    <div style={{ padding: "24px", textAlign: "center" }}>
-                      <Text size="small" style={{ color: "var(--fgColor-muted)" }}>{t.autoEmpty}</Text>
+                {/* Section 3: Repositories */}
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                      <div>
+                        <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.tplSecRepos}</Heading>
+                        <GuideText>{t.tplGuideRepos}</GuideText>
+                      </div>
+                      <Button size="small" leadingVisual={SyncIcon} disabled={!editingTpl.app_id} onClick={() => loadAppContext(editingTpl.app_id)}>
+                        {t.tplRefreshRepos}
+                      </Button>
                     </div>
-                  ) : (
-                    state.automations.map((job) => {
-                      const tpl = state.templates.find((t) => t.id === job.template_id);
-                      return (
-                        <div key={job.id} style={rowStyle}>
-                          <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                            <Stack gap="none">
+
+                    <FormControl>
+                      <FormControl.Label>{t.tplFieldRepoMode}</FormControl.Label>
+                      <Select
+                        block
+                        value={editingTpl.repo_mode}
+                        onChange={(e) => setEditingTpl({ ...editingTpl, repo_mode: e.target.value as any })}
+                      >
+                        <Select.Option value="all">{t.tplRepoModeAll}</Select.Option>
+                        <Select.Option value="manual">{t.tplRepoModeManual}</Select.Option>
+                        <Select.Option value="regex">{t.tplRepoModeRegex}</Select.Option>
+                      </Select>
+                    </FormControl>
+
+                    {editingTpl.repo_mode === "manual" && (
+                      <Stack direction="vertical" gap="condensed">
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          <TextInput
+                            leadingVisual={SearchIcon}
+                            placeholder={t.tplSearchRepos}
+                            value={repoSearch}
+                            onChange={(e) => setRepoSearch(e.target.value)}
+                          />
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              setEditingTpl({
+                                ...editingTpl,
+                                repositories: Array.from(new Set([...editingTpl.repositories, ...visibleRepos.map((r) => r.name)])),
+                              })
+                            }
+                          >
+                            {t.tplSelectVisible}
+                          </Button>
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              const current = new Set(editingTpl.repositories);
+                              for (const r of visibleRepos) {
+                                if (current.has(r.name)) current.delete(r.name);
+                                else current.add(r.name);
+                              }
+                              setEditingTpl({ ...editingTpl, repositories: Array.from(current) });
+                            }}
+                          >
+                            {t.tplInvert}
+                          </Button>
+                          <Button size="small" onClick={() => setEditingTpl({ ...editingTpl, repositories: [] })}>
+                            {t.tplClear}
+                          </Button>
+                        </div>
+
+                        <div style={{ maxHeight: 220, overflowY: "auto", border: "1px solid var(--borderColor-muted)", borderRadius: 6, padding: 8 }}>
+                          {visibleRepos.map((r) => (
+                            <label key={r.name} style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 2px", cursor: "pointer" }}>
+                              <Checkbox
+                                checked={editingTpl.repositories.includes(r.name)}
+                                onChange={(e) => {
+                                  const next = e.target.checked
+                                    ? Array.from(new Set([...editingTpl.repositories, r.name]))
+                                    : editingTpl.repositories.filter((x) => x !== r.name);
+                                  setEditingTpl({ ...editingTpl, repositories: next });
+                                }}
+                              />
+                              <RepoIcon size={14} />
+                              <Text style={{ fontSize: 13 }}>{r.name}</Text>
+                              <Label size="small" variant="secondary">{r.private ? t.tplPrivate : t.tplPublic}</Label>
+                              {r.archived && <Label size="small" variant="attention">{t.tplArchived}</Label>}
+                              {r.fork && <Label size="small" variant="secondary">{t.tplFork}</Label>}
+                            </label>
+                          ))}
+                        </div>
+
+                        <FormControl>
+                          <FormControl.Label>{t.tplExtraRepos}</FormControl.Label>
+                          <Textarea
+                            block
+                            rows={2}
+                            placeholder={t.tplExtraReposPlaceholder}
+                            value={extraReposText}
+                            onChange={(e) => setExtraReposText(e.target.value)}
+                          />
+                        </FormControl>
+                      </Stack>
+                    )}
+
+                    {editingTpl.repo_mode === "regex" && (
+                      <Stack direction="vertical" gap="condensed">
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+                          <FormControl>
+                            <FormControl.Label>{t.tplIncludeRegex}</FormControl.Label>
+                            <TextInput
+                              block
+                              value={editingTpl.repo_include_regex}
+                              onChange={(e) => setEditingTpl({ ...editingTpl, repo_include_regex: e.target.value })}
+                            />
+                          </FormControl>
+                          <FormControl>
+                            <FormControl.Label>{t.tplExcludeRegex}</FormControl.Label>
+                            <TextInput
+                              block
+                              value={editingTpl.repo_exclude_regex}
+                              onChange={(e) => setEditingTpl({ ...editingTpl, repo_exclude_regex: e.target.value })}
+                            />
+                          </FormControl>
+                          <FormControl>
+                            <FormControl.Label>{t.tplVisibility}</FormControl.Label>
+                            <Select
+                              block
+                              value={editingTpl.repo_visibility}
+                              onChange={(e) => setEditingTpl({ ...editingTpl, repo_visibility: e.target.value as any })}
+                            >
+                              <Select.Option value="all">{t.tplVisAll}</Select.Option>
+                              <Select.Option value="private">{t.tplVisPrivate}</Select.Option>
+                              <Select.Option value="public">{t.tplVisPublic}</Select.Option>
+                            </Select>
+                          </FormControl>
+                        </div>
+                        <Stack direction="horizontal" gap="normal" wrap="wrap">
+                          <FormControl>
+                            <Checkbox
+                              checked={editingTpl.exclude_archived}
+                              onChange={(e) => setEditingTpl({ ...editingTpl, exclude_archived: e.target.checked })}
+                            />
+                            <FormControl.Label>{t.tplExcludeArchived}</FormControl.Label>
+                          </FormControl>
+                          <FormControl>
+                            <Checkbox
+                              checked={editingTpl.exclude_forks}
+                              onChange={(e) => setEditingTpl({ ...editingTpl, exclude_forks: e.target.checked })}
+                            />
+                            <FormControl.Label>{t.tplExcludeForks}</FormControl.Label>
+                          </FormControl>
+                        </Stack>
+                        <div>
+                          <Button size="small" onClick={handlePreviewRepos} disabled={busy || !editingTpl.app_id}>
+                            {t.tplPreviewMatches}
+                          </Button>
+                        </div>
+                        {repoPreview && (
+                          <div style={SUBCARD_STYLE}>
+                            <GuideText style={{ marginBottom: 6 }}>{t.tplMatchedCount(repoPreview.length)}</GuideText>
+                            <LabelGroup>
+                              {repoPreview.slice(0, 20).map((name) => (
+                                <Label key={name} variant="secondary">{name}</Label>
+                              ))}
+                              {repoPreview.length > 20 && <Label variant="secondary">{t.tplMoreCount(repoPreview.length - 20)}</Label>}
+                            </LabelGroup>
+                          </div>
+                        )}
+                      </Stack>
+                    )}
+                  </Stack>
+                </div>
+
+                {/* Section 4: Permissions */}
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+                      <div>
+                        <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.tplSecPerms}</Heading>
+                        <GuideText>{t.tplGuidePerms}</GuideText>
+                      </div>
+                      {appGrantedPerms && (
+                        <Label variant="success">{t.tplAppGranted(Object.keys(appGrantedPerms).length)}</Label>
+                      )}
+                    </div>
+
+                    <Stack direction="horizontal" gap="condensed" wrap="wrap">
+                      <Button size="small" onClick={() => applyPermPreset("max")}>{t.tplPresetMax}</Button>
+                      <Button size="small" onClick={() => applyPermPreset("readonly")}>{t.tplPresetReadonly}</Button>
+                      <Button size="small" onClick={() => applyPermPreset("write")}>{t.tplPresetWrite}</Button>
+                      <Button size="small" onClick={() => applyPermPreset("ci")}>{t.tplPresetCi}</Button>
+                      <Button size="small" variant="danger" onClick={() => applyPermPreset("clear")}>{t.tplPresetClear}</Button>
+                    </Stack>
+
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                      <TextInput
+                        leadingVisual={SearchIcon}
+                        placeholder={t.tplSearchPerms}
+                        value={permSearch}
+                        onChange={(e) => setPermSearch(e.target.value)}
+                      />
+                      <Select value={permGroupFilter} onChange={(e) => setPermGroupFilter(e.target.value as any)}>
+                        <Select.Option value="all">{t.tplGroupAll}</Select.Option>
+                        <Select.Option value="repository">{t.tplGroupRepo}</Select.Option>
+                        <Select.Option value="organization">{t.tplGroupOrg}</Select.Option>
+                      </Select>
+                      {selectedPermKeys.length > 0 && (
+                        <Stack direction="horizontal" align="center" gap="condensed">
+                          <GuideText>{t.tplBatchLabel(selectedPermKeys.length)}</GuideText>
+                          <Button size="small" onClick={() => applyBatchPermLevel("read")}>{t.tplLevelRead}</Button>
+                          <Button size="small" onClick={() => applyBatchPermLevel("write")}>{t.tplLevelWrite}</Button>
+                          <Button size="small" onClick={() => applyBatchPermLevel("max")}>{t.tplLevelMax}</Button>
+                          <Button size="small" onClick={() => applyBatchPermLevel("")}>{t.tplLevelClear}</Button>
+                        </Stack>
+                      )}
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 10 }}>
+                      {visiblePerms.map((p) => {
+                        const grantedMax = appGrantedPerms ? appGrantedPerms[p.key] : undefined;
+                        const disabledByApp = Boolean(appGrantedPerms && !grantedMax);
+                        const cur = editingTpl.permissions[p.key] || "";
+                        const labelText = locale === "zh" ? PERM_LABELS_ZH[p.key] || p.label : p.label;
+                        const descText = locale === "zh" ? PERM_DESC_ZH[p.key] || p.desc : p.desc;
+
+                        return (
+                          <div
+                            key={p.key}
+                            style={{
+                              ...SUBCARD_STYLE,
+                              opacity: disabledByApp ? 0.55 : 1,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                               <Stack direction="horizontal" align="center" gap="condensed">
-                                <Text weight="semibold">{job.name}</Text>
-                                <Label variant={job.enabled ? "success" : "secondary"}>
-                                  {job.enabled ? t.autoEnabled : t.autoPaused}
-                                </Label>
-                                <Label variant="accent">{tpl?.name || job.template_id}</Label>
+                                <Checkbox
+                                  checked={selectedPermKeys.includes(p.key)}
+                                  disabled={disabledByApp}
+                                  onChange={(e) =>
+                                    setSelectedPermKeys((prev) =>
+                                      e.target.checked ? [...prev, p.key] : prev.filter((k) => k !== p.key)
+                                    )
+                                  }
+                                />
+                                <Text style={{ fontWeight: 600, fontSize: 13 }}>{labelText}</Text>
+                                <Label size="small" variant="secondary">{formatGroup(p.group, locale)}</Label>
                               </Stack>
-                              <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                                {t.autoNextRun}: {job.next_run_at || "-"} · {t.autoLastRun}: {job.last_run_at || t.autoNever}
-                              </Text>
-                            </Stack>
-                            <Stack direction="horizontal" gap="condensed">
-                              <Button size="small" leadingVisual={PlayIcon} disabled={busy} onClick={() => runJobNow(job)}>
-                                {t.autoRunNow}
-                              </Button>
-                              <Button size="small" onClick={() => toggleJob(job)}>
-                                {job.enabled ? t.autoPause : t.autoEnable}
-                              </Button>
-                              <Button size="small" variant="danger" onClick={() => deleteJob(job.id)}>
-                                {t.autoDelete}
-                              </Button>
-                            </Stack>
+                              {disabledByApp ? (
+                                <Label size="small" variant="attention">{t.tplUnavailable}</Label>
+                              ) : grantedMax ? (
+                                <Label size="small" variant="accent">{t.tplMaxBadge(formatLevel(grantedMax, locale))}</Label>
+                              ) : null}
+                            </div>
+                            <GuideText>{descText}</GuideText>
+                            <Select
+                              size="small"
+                              disabled={disabledByApp}
+                              value={cur}
+                              onChange={(e) => {
+                                const val = e.target.value as PermissionLevel;
+                                const next = { ...editingTpl.permissions };
+                                if (!val) delete next[p.key];
+                                else next[p.key] = val;
+                                setEditingTpl({ ...editingTpl, permissions: next });
+                              }}
+                            >
+                              <Select.Option value="">{t.tplLevelNone}</Select.Option>
+                              {p.levels
+                                .filter((lv) => !grantedMax || PERM_RANK[lv] <= PERM_RANK[grantedMax])
+                                .map((lv) => (
+                                  <Select.Option key={lv} value={lv}>
+                                    {formatLevel(lv, locale)}
+                                  </Select.Option>
+                                ))}
+                            </Select>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <FormControl>
+                      <FormControl.Label>{t.tplCustomPermsJson}</FormControl.Label>
+                      <Textarea
+                        block
+                        rows={2}
+                        placeholder={t.tplCustomPermsPlaceholder}
+                        value={customPermsText}
+                        onChange={(e) => setCustomPermsText(e.target.value)}
+                      />
+                    </FormControl>
+                  </Stack>
+                </div>
+              </Stack>
+            )}
+
+            {/* ================= ISSUED TOKENS ================= */}
+            {tab === "tokens" && (
+              <Stack direction="vertical" gap="normal">
+                <PageHeader>
+                  <PageHeader.TitleArea>
+                    <PageHeader.Title>{t.tokensTitle}</PageHeader.Title>
+                  </PageHeader.TitleArea>
+                  <PageHeader.Actions>
+                    <Stack direction="horizontal" gap="condensed">
+                      <Button size="small" leadingVisual={SyncIcon} disabled={busy} onClick={() => loadState()}>
+                        {t.tokensRefresh}
+                      </Button>
+                      <Button size="small" leadingVisual={TrashIcon} disabled={busy || tokenStats.expired + tokenStats.revoked === 0} onClick={handlePruneTokens}>
+                        {t.tokensPrune}
+                      </Button>
+                    </Stack>
+                  </PageHeader.Actions>
+                  <PageHeader.Description>
+                    <GuideText>{t.guideTokensPage}</GuideText>
+                  </PageHeader.Description>
+                </PageHeader>
+
+                <div style={{ ...CARD_STYLE, display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", justifyContent: "space-between" }}>
+                  <Stack direction="horizontal" align="center" gap="condensed">
+                    <Checkbox
+                      checked={state.tokens.length > 0 && selectedTokenIds.length === state.tokens.length}
+                      indeterminate={selectedTokenIds.length > 0 && selectedTokenIds.length < state.tokens.length}
+                      onChange={(e) =>
+                        setSelectedTokenIds(e.target.checked ? state.tokens.map((x) => x.id) : [])
+                      }
+                    />
+                    <Text style={{ fontSize: 13, color: "var(--fgColor-muted)" }}>
+                      {t.tokensSummary(tokenStats.active, tokenStats.expired, tokenStats.revoked, tokenStats.total)}
+                    </Text>
+                  </Stack>
+                  <Stack direction="horizontal" gap="condensed">
+                    <Button
+                      size="small"
+                      leadingVisual={CopyIcon}
+                      disabled={!state.tokens.length}
+                      onClick={() => {
+                        const list = selectedTokenIds.length
+                          ? state.tokens.filter((x) => selectedTokenIds.includes(x.id))
+                          : state.tokens;
+                        copyText(JSON.stringify(list, null, 2));
+                      }}
+                    >
+                      {t.tokensCopyJson}
+                    </Button>
+                    <Button size="small" variant="danger" leadingVisual={TrashIcon} disabled={busy || !selectedTokenIds.length} onClick={handleBatchRevoke}>
+                      {t.tokensBatchRevoke}
+                    </Button>
+                  </Stack>
+                </div>
+
+                {state.tokens.length === 0 ? (
+                  <div style={{ ...CARD_STYLE, textAlign: "center", padding: 40 }}>
+                    <GuideText>{t.tokensEmpty}</GuideText>
+                  </div>
+                ) : (
+                  <Stack direction="vertical" gap="condensed">
+                    {state.tokens.map((tok) => {
+                      const expMs = Date.parse(tok.expires_at);
+                      const remainingMs = expMs - nowMs;
+                      const isExpired = !tok.revoked && remainingMs <= 0;
+                      const isUsable = !tok.revoked && !isExpired;
+                      const isProxy = tok.token_kind === "proxy" || tok.token.startsWith("ghts_");
+                      const exchangeCmd = `${"cur" + "l"} -sS -m 15 --speed-limit 102400 --speed-time 15 -H "Authorization: Bearer ${tok.token}" "${origin}/proxy/token"`;
+
+                      return (
+                        <div
+                          key={tok.id}
+                          style={{
+                            ...CARD_STYLE,
+                            borderColor: !isUsable ? "var(--borderColor-danger-muted)" : "var(--borderColor-default)",
+                            opacity: tok.revoked ? 0.72 : 1,
+                          }}
+                        >
+                          <Stack direction="vertical" gap="condensed">
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+                              <Stack direction="horizontal" align="center" gap="condensed" wrap="wrap">
+                                <Checkbox
+                                  checked={selectedTokenIds.includes(tok.id)}
+                                  onChange={(e) =>
+                                    setSelectedTokenIds((prev) =>
+                                      e.target.checked ? [...prev, tok.id] : prev.filter((x) => x !== tok.id)
+                                    )
+                                  }
+                                />
+                                <Heading as="h3" style={{ fontSize: 15 }}>{tok.batch_name}</Heading>
+                                <Label variant={tok.revoked ? "danger" : isExpired ? "danger" : "success"}>
+                                  {tok.revoked ? t.tokensRevoked : isExpired ? t.tokensExpired : t.tokensActive}
+                                </Label>
+                                <Label variant={isProxy ? "accent" : "secondary"}>
+                                  {isProxy ? t.tokensKindProxy : t.tokensKindNative}
+                                </Label>
+                                {isUsable && (
+                                  <Label variant="secondary">
+                                    <ClockIcon size={12} /> {formatRemaining(remainingMs, locale)}
+                                  </Label>
+                                )}
+                                <Label variant="secondary">{formatTrigger(tok.trigger, locale)}</Label>
+                                {tok.clamped_count ? <Label variant="attention">{t.tokensClamped(tok.clamped_count)}</Label> : null}
+                              </Stack>
+
+                              <Stack direction="horizontal" gap="condensed" wrap="wrap">
+                                {tplById.has(tok.template_id) && (
+                                  <Button
+                                    size="small"
+                                    variant={!isUsable ? "primary" : "default"}
+                                    leadingVisual={SyncIcon}
+                                    disabled={busy}
+                                    onClick={() => handleGenerateToken(tok.template_id)}
+                                  >
+                                    {t.tokensReissue}
+                                  </Button>
+                                )}
+                                {isUsable && (
+                                  <>
+                                    <Button size="small" variant="primary" leadingVisual={CopyIcon} onClick={() => copyText(tok.token)}>
+                                      {t.tokensCopyRaw}
+                                    </Button>
+                                    {isProxy ? (
+                                      <>
+                                        <Button size="small" leadingVisual={KeyIcon} disabled={busy} onClick={() => handleExtractNativeToken(tok)}>
+                                          {t.tokensExtractNative}
+                                        </Button>
+                                        <Button size="small" onClick={() => copyText(`${origin}/proxy/api`)}>
+                                          {t.tokensCopyProxyApi}
+                                        </Button>
+                                        <Button size="small" onClick={() => copyText(exchangeCmd)}>
+                                          {t.tokensCopyExchangeCmd}
+                                        </Button>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Button size="small" onClick={() => copyText(`https://x-access-token:${tok.token}@github.com`)}>
+                                          {t.tokensCopyGit}
+                                        </Button>
+                                        <Button size="small" onClick={() => copyText(`export GH_TOKEN=${tok.token}`)}>
+                                          {t.tokensCopyEnv}
+                                        </Button>
+                                      </>
+                                    )}
+                                    <Button size="small" variant="danger" disabled={busy} onClick={() => handleRevokeToken(tok)}>
+                                      {t.tokensRevoke}
+                                    </Button>
+                                  </>
+                                )}
+                              </Stack>
+                            </div>
+
+                            <div
+                              style={{
+                                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                                fontSize: 12,
+                                padding: "6px 10px",
+                                borderRadius: 6,
+                                backgroundColor: "var(--bgColor-muted)",
+                                overflowX: "auto",
+                                color: isUsable ? "var(--fgColor-default)" : "var(--fgColor-muted)",
+                                textDecoration: isUsable ? "none" : "line-through",
+                              }}
+                            >
+                              {tok.token}
+                            </div>
+
+                            {isExpired && (
+                              <GuideText style={{ color: "var(--fgColor-danger)" }}>{t.tokensExpiredHint}</GuideText>
+                            )}
+
+                            {isUsable && isProxy && (
+                              <GuideText>{t.tokensProxyUsageHint(origin)}</GuideText>
+                            )}
+
+                            <GuideText>
+                              {t.tokensIssuedAt} {formatLocalDateTime(tok.issued_at, locale)} · {t.tokensExpiresAt}{" "}
+                              {formatLocalDateTime(tok.expires_at, locale)}
+                              {tok.auto_revoke_at ? ` · ${t.tokensAutoRevokeAt} ${formatLocalDateTime(tok.auto_revoke_at, locale)}` : ""}
+                              {isProxy && tok.upstream_expires_at
+                                ? ` · ${t.tokensUpstreamExp} ${formatLocalDateTime(tok.upstream_expires_at, locale)}`
+                                : ""}
+                            </GuideText>
                           </Stack>
                         </div>
                       );
-                    })
-                  )}
+                    })}
+                  </Stack>
+                )}
+              </Stack>
+            )}
+
+            {/* ================= AUTOMATIONS ================= */}
+            {tab === "automations" && (
+              <Stack direction="vertical" gap="normal">
+                <PageHeader>
+                  <PageHeader.TitleArea>
+                    <PageHeader.Title>{t.autoTitle}</PageHeader.Title>
+                  </PageHeader.TitleArea>
+                  <PageHeader.Actions>
+                    <Button variant="primary" leadingVisual={PlayIcon} disabled={busy || !state.automations.length} onClick={handleRunAllJobs}>
+                      {t.autoRunAll}
+                    </Button>
+                  </PageHeader.Actions>
+                  <PageHeader.Description>
+                    <GuideText>{t.guideAutomationsPage}</GuideText>
+                  </PageHeader.Description>
+                </PageHeader>
+
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div>
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.autoCreateCard}</Heading>
+                      <GuideText>{t.autoCreateGuide}</GuideText>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
+                      <FormControl required>
+                        <FormControl.Label>{t.autoFieldName}</FormControl.Label>
+                        <TextInput block placeholder={t.autoNamePlaceholder} value={jobName} onChange={(e) => setJobName(e.target.value)} />
+                      </FormControl>
+                      <FormControl required>
+                        <FormControl.Label>{t.autoFieldTemplate}</FormControl.Label>
+                        <Select block value={jobTplId || state.templates[0]?.id || ""} onChange={(e) => setJobTplId(e.target.value)}>
+                          <Select.Option value="">{t.autoSelectTemplate}</Select.Option>
+                          {state.templates.map((x) => (
+                            <Select.Option key={x.id} value={x.id}>{x.name}</Select.Option>
+                          ))}
+                        </Select>
+                      </FormControl>
+                      <FormControl>
+                        <FormControl.Label>{t.autoFieldTrigger}</FormControl.Label>
+                        <Select block value={jobTrigger} onChange={(e) => setJobTrigger(e.target.value as any)}>
+                          <Select.Option value="interval">{t.autoTrigInterval}</Select.Option>
+                          <Select.Option value="daily">{t.autoTrigDaily}</Select.Option>
+                          <Select.Option value="weekly">{t.autoTrigWeekly}</Select.Option>
+                          <Select.Option value="once">{t.autoTrigOnce}</Select.Option>
+                        </Select>
+                      </FormControl>
+                    </div>
+
+                    {jobTrigger === "interval" ? (
+                      <div style={{ display: "grid", gridTemplateColumns: "160px 160px", gap: 12 }}>
+                        <FormControl>
+                          <FormControl.Label>{t.autoFieldEvery}</FormControl.Label>
+                          <TextInput block type="number" min={1} value={String(jobIntervalVal)} onChange={(e) => setJobIntervalVal(Math.max(1, Number(e.target.value) || 1))} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{t.autoFieldUnit}</FormControl.Label>
+                          <Select block value={jobIntervalUnit} onChange={(e) => setJobIntervalUnit(e.target.value as any)}>
+                            <Select.Option value="minutes">{t.autoUnitMin}</Select.Option>
+                            <Select.Option value="hours">{t.autoUnitHour}</Select.Option>
+                            <Select.Option value="days">{t.autoUnitDay}</Select.Option>
+                          </Select>
+                        </FormControl>
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                        {jobTrigger === "once" && (
+                          <div>
+                            <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{t.autoFieldDate}</label>
+                            <input type="date" min={toLocalDateStr(new Date())} value={jobRunDate} onChange={(e) => setJobRunDate(e.target.value)} style={NATIVE_INPUT_STYLE} />
+                          </div>
+                        )}
+                        {jobTrigger === "weekly" && (
+                          <FormControl>
+                            <FormControl.Label>{t.autoFieldWeekday}</FormControl.Label>
+                            <Select value={String(jobWeekday)} onChange={(e) => setJobWeekday(Number(e.target.value))}>
+                              {t.autoWeekdays.map((wd, idx) => (
+                                <Select.Option key={wd} value={String(idx)}>{wd}</Select.Option>
+                              ))}
+                            </Select>
+                          </FormControl>
+                        )}
+                        <div>
+                          <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{t.autoFieldTime}</label>
+                          <input type="time" value={jobTime} onChange={(e) => setJobTime(e.target.value)} style={NATIVE_INPUT_STYLE} />
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <Button variant="primary" leadingVisual={PlusIcon} disabled={busy || !jobName.trim() || !(jobTplId || state.templates[0]?.id)} onClick={handleAddJob}>
+                        {t.autoAdd}
+                      </Button>
+                    </div>
+                  </Stack>
+                </div>
+
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="condensed">
+                    <Heading as="h3" style={{ fontSize: 15 }}>{t.autoListTitle(state.automations.length)}</Heading>
+                    {state.automations.length === 0 ? (
+                      <GuideText>{t.autoEmpty}</GuideText>
+                    ) : (
+                      state.automations.map((job) => (
+                        <div key={job.id} style={{ ...SUBCARD_STYLE, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                          <Stack direction="vertical" gap="none">
+                            <Stack direction="horizontal" align="center" gap="condensed">
+                              <Text style={{ fontWeight: 600 }}>{job.name}</Text>
+                              <Label variant={job.enabled ? "success" : "secondary"}>{job.enabled ? t.autoEnabled : t.autoPaused}</Label>
+                              <Label variant="secondary">{tplById.get(job.template_id)?.name || job.template_id}</Label>
+                            </Stack>
+                            <GuideText>
+                              {t.autoNextRun} {formatLocalDateTime(job.next_run_at, locale)} · {t.autoLastRun}{" "}
+                              {job.last_run_at ? formatLocalDateTime(job.last_run_at, locale) : t.autoNever}
+                            </GuideText>
+                          </Stack>
+                          <Stack direction="horizontal" gap="condensed">
+                            <Button size="small" leadingVisual={PlayIcon} disabled={busy} onClick={() => handleRunJob(job)}>{t.autoRunNow}</Button>
+                            <Button size="small" disabled={busy} onClick={() => handleToggleJob(job)}>{job.enabled ? t.autoPause : t.autoEnable}</Button>
+                            <Button size="small" variant="danger" disabled={busy} onClick={() => handleDeleteJob(job.id)}>{t.autoDelete}</Button>
+                          </Stack>
+                        </div>
+                      ))
+                    )}
+                  </Stack>
                 </div>
               </Stack>
             )}
 
-            {/* ===================== GITHUB APPS VIEW ===================== */}
-            {nav === "apps" && (
-              <Stack gap="normal">
+            {/* ================= APPS ================= */}
+            {tab === "apps" && (
+              <Stack direction="vertical" gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">{t.appsTitle}</PageHeader.Title>
+                    <PageHeader.Title>{t.appsTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
-
+                  <PageHeader.Description>
+                    <GuideText>{t.guideAppsPage}</GuideText>
+                  </PageHeader.Description>
                 </PageHeader>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{appForm.id ? t.appsEditCard : t.appsNewCard}</Text>
-                  </div>
-                  <div style={{ padding: "16px" }}>
-                    <Stack gap="normal">
-                      <Stack direction="horizontal" gap="normal" wrap="wrap">
-                        <FormControl required style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>{t.appsFieldName}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={appForm.name}
-                            onChange={(e) => setAppForm({ ...appForm, name: e.target.value })}
-                            placeholder="my-private-token-app"
-                          />
-                        </FormControl>
-                        <FormControl required style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>{t.appsFieldClientId}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={appForm.client_id}
-                            onChange={(e) => setAppForm({ ...appForm, client_id: e.target.value })}
-                            placeholder="Iv23li..."
-                          />
-                        </FormControl>
-                      </Stack>
-
-                      <Stack direction="horizontal" gap="normal" wrap="wrap" align="end">
-                        <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>{t.appsFieldInstallId}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={appForm.installation_id}
-                            onChange={(e) => setAppForm({ ...appForm, installation_id: e.target.value })}
-                            placeholder="12345678"
-                          />
-                        </FormControl>
-                        <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>{t.appsFieldHostname}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={appForm.hostname}
-                            onChange={(e) => setAppForm({ ...appForm, hostname: e.target.value })}
-                            placeholder="api.github.com"
-                          />
-                        </FormControl>
-                        <Button onClick={detectInstallations} disabled={busy || !appForm.client_id}>
-                          {t.appsDetectInstall}
-                        </Button>
-                      </Stack>
-
-                      {detectedInstalls.length > 0 && (
-                        <LabelGroup>
-                          {detectedInstalls.map((inst) => (
-                            <Button
-                              key={inst.id}
-                              size="small"
-                              onClick={() => setAppForm((p) => ({ ...p, installation_id: inst.id }))}
-                            >
-                              {inst.account} (#{inst.id} · {inst.repository_selection})
-                            </Button>
-                          ))}
-                        </LabelGroup>
-                      )}
-
-                      <FormControl>
-                        <FormControl.Label>{t.appsFieldPem}</FormControl.Label>
-                        <Stack gap="condensed">
-                          <input
-                            type="file"
-                            accept=".pem,.key,text/plain"
-                            onChange={(e) => {
-                              const f = e.target.files?.[0];
-                              if (!f) return;
-                              const reader = new FileReader();
-                              reader.onload = () => setAppForm((p) => ({ ...p, pem_content: String(reader.result || "") }));
-                              reader.readAsText(f);
-                            }}
-                          />
-                          <Textarea
-                            block
-                            rows={4}
-                            value={appForm.pem_content}
-                            onChange={(e) => setAppForm({ ...appForm, pem_content: e.target.value })}
-                            placeholder="-----BEGIN RSA PRIVATE KEY----- ..."
-                          />
-                        </Stack>
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div>
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{appEditId ? t.appsEditCard : t.appsNewCard}</Heading>
+                      <GuideText>{t.appsFormGuide}</GuideText>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+                      <FormControl required>
+                        <FormControl.Label>{t.appsFieldName}</FormControl.Label>
+                        <TextInput block placeholder={t.appsNamePlaceholder} value={appName} onChange={(e) => setAppName(e.target.value)} />
                       </FormControl>
+                      <FormControl required>
+                        <FormControl.Label>{t.appsFieldClientId}</FormControl.Label>
+                        <TextInput block value={appClientId} onChange={(e) => setAppClientId(e.target.value)} />
+                        <FormControl.Caption><GuideText>{t.appsClientIdGuide}</GuideText></FormControl.Caption>
+                      </FormControl>
+                      <FormControl>
+                        <FormControl.Label>{t.appsFieldInstallId}</FormControl.Label>
+                        <TextInput block value={appInstallId} onChange={(e) => setAppInstallId(e.target.value)} />
+                        <FormControl.Caption><GuideText>{t.appsInstallIdGuide}</GuideText></FormControl.Caption>
+                      </FormControl>
+                      <FormControl>
+                        <FormControl.Label>{t.appsFieldHostname}</FormControl.Label>
+                        <TextInput block value={appHostname} onChange={(e) => setAppHostname(e.target.value)} />
+                        <FormControl.Caption><GuideText>{t.appsHostnameGuide}</GuideText></FormControl.Caption>
+                      </FormControl>
+                    </div>
 
-                      <Stack direction="horizontal" justify="end" gap="condensed">
-                        {appForm.id && <Button onClick={() => setAppForm(EMPTY_APP)}>{t.appsCancelEdit}</Button>}
-                        <Button variant="primary" disabled={busy || !appForm.name || !appForm.client_id} onClick={saveApp}>
-                          {t.appsSave}
-                        </Button>
+                    <FormControl>
+                      <FormControl.Label>{t.appsFieldPem}</FormControl.Label>
+                      <Stack direction="vertical" gap="condensed">
+                        <input
+                          type="file"
+                          accept=".pem,.key,text/plain"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (f) setAppPem(await f.text());
+                          }}
+                        />
+                        <Textarea block rows={4} value={appPem} onChange={(e) => setAppPem(e.target.value)} />
                       </Stack>
+                      <FormControl.Caption><GuideText>{t.appsPemGuide}</GuideText></FormControl.Caption>
+                    </FormControl>
+
+                    {detectedInstalls.length > 0 && (
+                      <Stack direction="horizontal" gap="condensed" wrap="wrap">
+                        {detectedInstalls.map((inst) => (
+                          <Button
+                            key={inst.id}
+                            size="small"
+                            leadingVisual={appInstallId === inst.id ? CheckIcon : undefined}
+                            onClick={() => setAppInstallId(inst.id)}
+                          >
+                            {inst.account} · {inst.id} · {inst.repository_selection === "all" ? t.appsRepoSelAll : t.appsRepoSelSelected}
+                          </Button>
+                        ))}
+                      </Stack>
+                    )}
+
+                    <Stack direction="horizontal" gap="condensed">
+                      <Button disabled={busy || !appClientId.trim()} onClick={handleDetectInstallations}>
+                        {t.appsDetectInstall}
+                      </Button>
+                      {appEditId && <Button onClick={resetAppForm}>{t.appsCancelEdit}</Button>}
+                      <Button variant="primary" disabled={busy || !appName.trim() || !appClientId.trim()} onClick={handleSaveApp}>
+                        {t.appsSave}
+                      </Button>
                     </Stack>
-                  </div>
+                  </Stack>
                 </div>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{t.appsListTitle(state.apps.length)}</Text>
-                  </div>
-                  {state.apps.map((a) => (
-                    <div key={a.id} style={rowStyle}>
-                      <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
-                        <Stack gap="none">
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="condensed">
+                    <Heading as="h3" style={{ fontSize: 15 }}>{t.appsListTitle(state.apps.length)}</Heading>
+                    {state.apps.map((a) => (
+                      <div key={a.id} style={{ ...SUBCARD_STYLE, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                        <Stack direction="vertical" gap="none">
                           <Stack direction="horizontal" align="center" gap="condensed">
-                            <Text weight="semibold">{a.name}</Text>
+                            <Text style={{ fontWeight: 600 }}>{a.name}</Text>
                             <Label variant={a.has_pem ? "success" : "danger"}>
-                              {a.has_pem ? t.appsPemOk : t.appsPemMissing}
+                              <LockIcon size={12} /> {a.has_pem ? t.appsPemOk : t.appsPemMissing}
                             </Label>
                           </Stack>
-                          <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                            Client/App ID: {a.client_id} · Installation ID: {a.installation_id || t.appsUnset} · Host: {a.hostname}
-                          </Text>
+                          <GuideText>
+                            {t.appsMetaClient} {a.client_id} · {t.appsMetaInstall} {a.installation_id || t.appsUnset} · {t.appsMetaHost} {a.hostname}
+                          </GuideText>
                         </Stack>
                         <Stack direction="horizontal" gap="condensed">
                           <Button
                             size="small"
-                            onClick={() =>
-                              setAppForm({
-                                id: a.id,
-                                name: a.name,
-                                client_id: a.client_id,
-                                installation_id: a.installation_id,
-                                hostname: a.hostname,
-                                pem_content: "",
-                              })
-                            }
+                            onClick={() => {
+                              setAppEditId(a.id);
+                              setAppName(a.name);
+                              setAppClientId(a.client_id);
+                              setAppInstallId(a.installation_id);
+                              setAppHostname(a.hostname);
+                              setAppPem("");
+                            }}
                           >
                             {t.appsEdit}
                           </Button>
-                          <Button size="small" variant="danger" onClick={() => deleteApp(a.id)}>
+                          <Button size="small" variant="danger" disabled={busy} onClick={() => handleDeleteApp(a.id)}>
                             {t.appsDelete}
                           </Button>
                         </Stack>
-                      </Stack>
-                    </div>
-                  ))}
+                      </div>
+                    ))}
+                  </Stack>
                 </div>
               </Stack>
             )}
 
-            {/* ===================== SETTINGS & AUDIT VIEW ===================== */}
-            {nav === "settings" && (
-              <Stack gap="normal">
+            {/* ================= SETTINGS & AUDIT ================= */}
+            {tab === "settings" && (
+              <Stack direction="vertical" gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">{t.settingsTitle}</PageHeader.Title>
+                    <PageHeader.Title>{t.settingsTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
+                  <PageHeader.Description>
+                    <GuideText>{t.guideSettingsPage}</GuideText>
+                  </PageHeader.Description>
                 </PageHeader>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{t.settingsApiCard}</Text>
-                  </div>
-                  <div style={{ padding: "16px" }}>
-                    <Stack gap="normal">
-                      <Stack direction="horizontal" gap="normal" wrap="wrap">
-                        <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>{t.settingsApiVersion}</FormControl.Label>
-                          <TextInput
-                            block
-                            value={settingsForm.api_version}
-                            onChange={(e) => setSettingsForm({ ...settingsForm, api_version: e.target.value })}
-                          />
-                        </FormControl>
-                        <FormControl style={{ width: "200px" }}>
-                          <FormControl.Label>{t.settingsJwtMin}</FormControl.Label>
-                          <TextInput
-                            block
-                            type="number"
-                            min={1}
-                            max={10}
-                            value={String(settingsForm.jwt_duration_min)}
-                            onChange={(e) =>
-                              setSettingsForm({
-                                ...settingsForm,
-                                jwt_duration_min: Math.max(1, Math.min(10, Number(e.target.value) || 5)),
-                              })
-                            }
-                          />
-                        </FormControl>
-                      </Stack>
-
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="normal">
+                    <div>
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.settingsApiCard}</Heading>
+                      <GuideText>{t.settingsApiGuide}</GuideText>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
                       <FormControl>
-                        <Checkbox
-                          checked={settingsForm.webhook_enabled}
-                          onChange={(e) => setSettingsForm({ ...settingsForm, webhook_enabled: e.target.checked })}
-                        />
-                        <FormControl.Label>{t.settingsWebhookEnable}</FormControl.Label>
+                        <FormControl.Label>{t.settingsApiVersion}</FormControl.Label>
+                        <TextInput block value={setApiVer} onChange={(e) => setSetApiVer(e.target.value)} />
                       </FormControl>
-
-                      {settingsForm.webhook_enabled && (
-                        <>
-                          <FormControl>
-                            <FormControl.Label>{t.settingsWebhookUrl}</FormControl.Label>
-                            <TextInput
-                              block
-                              value={settingsForm.webhook_url}
-                              onChange={(e) => setSettingsForm({ ...settingsForm, webhook_url: e.target.value })}
-                              placeholder="https://..."
-                            />
-                          </FormControl>
-                          <FormControl>
-                            <FormControl.Label>{t.settingsWebhookHeaders}</FormControl.Label>
-                            <Textarea
-                              block
-                              rows={3}
-                              value={webhookHeadersText}
-                              onChange={(e) => setWebhookHeadersText(e.target.value)}
-                            />
-                          </FormControl>
-                        </>
-                      )}
-
-                      <Stack direction="horizontal" justify="end">
-                        <Button variant="primary" disabled={busy} onClick={saveSettings}>
-                          {t.settingsSave}
-                        </Button>
-                      </Stack>
-                    </Stack>
-                  </div>
+                      <FormControl>
+                        <FormControl.Label>{t.settingsJwtMin}</FormControl.Label>
+                        <TextInput block type="number" min={1} max={10} value={String(setJwtMin)} onChange={(e) => setSetJwtMin(Number(e.target.value) || 9)} />
+                      </FormControl>
+                    </div>
+                    <FormControl>
+                      <Checkbox checked={setWhEnabled} onChange={(e) => setSetWhEnabled(e.target.checked)} />
+                      <FormControl.Label>{t.settingsWebhookEnable}</FormControl.Label>
+                    </FormControl>
+                    {setWhEnabled && (
+                      <>
+                        <FormControl>
+                          <FormControl.Label>{t.settingsWebhookUrl}</FormControl.Label>
+                          <TextInput block value={setWhUrl} onChange={(e) => setSetWhUrl(e.target.value)} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{t.settingsWebhookHeaders}</FormControl.Label>
+                          <Textarea block rows={3} value={setWhHeaders} onChange={(e) => setSetWhHeaders(e.target.value)} />
+                        </FormControl>
+                      </>
+                    )}
+                    <div>
+                      <Button variant="primary" disabled={busy} onClick={handleSaveSettings}>{t.settingsSave}</Button>
+                    </div>
+                  </Stack>
                 </div>
 
-                <div style={cardStyle}>
-                  <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{t.settingsAuditCard(state.logs.length)}</Text>
-                  </div>
-                  <div style={{ maxHeight: "360px", overflowY: "auto" }}>
-                    {state.logs.map((log, i) => (
-                      <div key={`${log.ts}-${i}`} style={rowStyle}>
-                        <Stack direction="horizontal" align="center" justify="space-between" gap="condensed" wrap="wrap">
-                          <Stack direction="horizontal" align="center" gap="condensed">
-                            <Label size="small" variant="secondary">{log.event}</Label>
-                            <Text size="small" weight="semibold">{log.target}</Text>
-                            <Text size="small" style={{ color: "var(--fgColor-muted)" }}>{log.detail}</Text>
-                          </Stack>
-                          <Text size="small" style={{ fontFamily: "var(--fontStack-monospace)", color: "var(--fgColor-muted)" }}>
-                            {log.ts}
-                          </Text>
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="condensed">
+                    <div>
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.settingsAuditCard(state.audit.length)}</Heading>
+                      <GuideText>{t.settingsAuditGuide}</GuideText>
+                    </div>
+                    {state.audit.map((a, idx) => (
+                      <div key={`${a.ts}-${idx}`} style={{ ...SUBCARD_STYLE, display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <Stack direction="horizontal" align="center" gap="condensed" wrap="wrap">
+                          <Label variant="secondary">{formatAuditEvent(a.event, locale)}</Label>
+                          <Text style={{ fontWeight: 600, fontSize: 13 }}>{a.target}</Text>
+                          <GuideText>{a.detail}</GuideText>
                         </Stack>
+                        <GuideText>{formatLocalDateTime(a.ts, locale)}</GuideText>
                       </div>
                     ))}
-                  </div>
+                  </Stack>
                 </div>
               </Stack>
             )}
@@ -2267,3 +2426,5 @@ export default function App() {
     </div>
   );
 }
+
+export default App;

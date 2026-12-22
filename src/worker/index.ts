@@ -8,12 +8,15 @@ import {
   type AppConfig,
   type AuditLog,
   type AutomationJob,
+  type ExpiryMode,
+  type ExpiryTarget,
   type GlobalSettings,
   type GrantedLevel,
   type IssuedTokenRecord,
   type PermissionLevel,
   type RepoItem,
   type TokenTemplate,
+  type TtlUnit,
   type UserInfo,
 } from "../shared/types";
 import { decryptSecret, encryptSecret, signGitHubAppJwt, signSession, verifySession } from "./crypto";
@@ -64,9 +67,19 @@ const DEFAULT_SETTINGS: GlobalSettings = {
 };
 
 const STORE_KEY = "studio:state:v1";
+const MAX_AUTO_REVOKE_SEC = 59 * 60;
+const MAX_LEASE_SEC = 365 * 86400;
 
 function nowIso(): string {
   return new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
+}
+
+function generateProxyToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(36));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `ghts_${b64}`;
 }
 
 function getSecret(env: Env, key: "SESSION_SECRET" | "ENCRYPTION_KEY"): string {
@@ -79,9 +92,113 @@ function getSecret(env: Env, key: "SESSION_SECRET" | "ENCRYPTION_KEY"): string {
 function safeRegex(pattern: string): RegExp {
   try {
     return new RegExp(pattern);
-  } catch (e) {
+  } catch {
     throw new HttpError(400, `Invalid regex: ${pattern}`);
   }
+}
+
+function computeTtlSec(val: number, unit: TtlUnit): number {
+  const v = Math.max(1, Number(val || 1));
+  if (unit === "seconds") return v;
+  if (unit === "minutes") return v * 60;
+  if (unit === "hours") return v * 3600;
+  return v * 86400;
+}
+
+function normalizeUnit(raw: unknown): TtlUnit {
+  if (raw === "seconds" || raw === "minutes" || raw === "hours" || raw === "days") return raw;
+  return "hours";
+}
+
+function normalizeTemplate(raw: Partial<TokenTemplate> & Record<string, unknown>): TokenTemplate {
+  const ttlUnit = normalizeUnit(raw.ttl_unit);
+  const ttlValue = Math.max(1, Number(raw.ttl_value || 48));
+  let expiryMode: ExpiryMode = "proxy_lease";
+  if (raw.expiry_mode === "natural") {
+    expiryMode = "natural";
+  } else if (raw.expiry_mode === "auto_revoke") {
+    const sec = computeTtlSec(ttlValue, ttlUnit);
+    expiryMode = sec > MAX_AUTO_REVOKE_SEC ? "proxy_lease" : "auto_revoke";
+  } else if (raw.expiry_mode === "proxy_lease" || raw.expiry_mode === "auto_rotate") {
+    expiryMode = "proxy_lease";
+  }
+  const expiryTarget: ExpiryTarget = raw.expiry_target === "calendar" ? "calendar" : "duration";
+  return {
+    id: String(raw.id || crypto.randomUUID().slice(0, 12)),
+    name: String(raw.name || "").trim(),
+    app_id: String(raw.app_id || ""),
+    description: String(raw.description || ""),
+    naming_pattern: String(raw.naming_pattern || "{template}-{date}-{seq}"),
+    name_regex: String(raw.name_regex || ""),
+    expiry_mode: expiryMode,
+    expiry_target: expiryTarget,
+    ttl_value: ttlValue,
+    ttl_unit: ttlUnit,
+    expires_on: String(raw.expires_on || ""),
+    revoke_previous: raw.revoke_previous !== false,
+    repo_mode: raw.repo_mode === "manual" || raw.repo_mode === "regex" ? raw.repo_mode : "all",
+    repo_visibility: raw.repo_visibility === "private" || raw.repo_visibility === "public" ? raw.repo_visibility : "all",
+    repo_include_regex: String(raw.repo_include_regex || ""),
+    repo_exclude_regex: String(raw.repo_exclude_regex || ""),
+    exclude_archived: raw.exclude_archived !== false,
+    exclude_forks: Boolean(raw.exclude_forks),
+    repositories: Array.isArray(raw.repositories) ? raw.repositories.map(String) : [],
+    permissions: raw.permissions && typeof raw.permissions === "object" ? (raw.permissions as Record<string, PermissionLevel>) : {},
+  };
+}
+
+function normalizeToken(raw: Partial<IssuedTokenRecord> & Record<string, unknown>): IssuedTokenRecord {
+  const kind = raw.token_kind === "proxy" || String(raw.token || "").startsWith("ghts_") ? "proxy" : "native";
+  return {
+    id: String(raw.id || crypto.randomUUID().slice(0, 12)),
+    token_kind: kind,
+    template_id: String(raw.template_id || ""),
+    template_name: String(raw.template_name || ""),
+    batch_name: String(raw.batch_name || ""),
+    hostname: String(raw.hostname || "api.github.com"),
+    token: String(raw.token || ""),
+    issued_at: String(raw.issued_at || ""),
+    expires_at: String(raw.expires_at || ""),
+    auto_revoke_at: raw.auto_revoke_at ? String(raw.auto_revoke_at) : null,
+    upstream_token: raw.upstream_token ? String(raw.upstream_token) : undefined,
+    upstream_expires_at: raw.upstream_expires_at ? String(raw.upstream_expires_at) : undefined,
+    permissions: raw.permissions && typeof raw.permissions === "object" ? (raw.permissions as Record<string, string>) : {},
+    clamped_count: typeof raw.clamped_count === "number" ? raw.clamped_count : undefined,
+    repositories: Array.isArray(raw.repositories) ? raw.repositories.map(String) : [],
+    revoked: Boolean(raw.revoked),
+    trigger: String(raw.trigger || "manual"),
+  };
+}
+
+function normalizeJob(raw: Partial<AutomationJob> & Record<string, unknown>): AutomationJob {
+  const tt = raw.trigger_type === "daily" || raw.trigger_type === "weekly" || raw.trigger_type === "once" ? raw.trigger_type : "interval";
+  const unit = raw.interval_unit === "hours" || raw.interval_unit === "days" ? raw.interval_unit : "minutes";
+  return {
+    id: String(raw.id || crypto.randomUUID().slice(0, 12)),
+    name: String(raw.name || "").trim(),
+    template_id: String(raw.template_id || ""),
+    trigger_type: tt,
+    interval_value: Math.max(1, Number(raw.interval_value || 60)),
+    interval_unit: unit,
+    time_of_day: String(raw.time_of_day || "09:00"),
+    timezone_offset_min: Number.isFinite(Number(raw.timezone_offset_min)) ? Number(raw.timezone_offset_min) : 0,
+    run_date: String(raw.run_date || ""),
+    weekday: Number(raw.weekday || 0),
+    enabled: raw.enabled !== false,
+    notify: raw.notify !== false,
+    last_run_at: String(raw.last_run_at || ""),
+    next_run_at: String(raw.next_run_at || ""),
+  };
+}
+
+function toPublicToken(tok: IssuedTokenRecord): IssuedTokenRecord {
+  const { upstream_token: _u, ...rest } = tok;
+  return rest;
+}
+
+function isTokenExpired(tok: IssuedTokenRecord, nowMs = Date.now()): boolean {
+  const exp = new Date(tok.expires_at).getTime();
+  return !Number.isFinite(exp) || nowMs >= exp;
 }
 
 async function loadStore(env: Env): Promise<StoreData> {
@@ -89,9 +206,9 @@ async function loadStore(env: Env): Promise<StoreData> {
   const d = (raw as Partial<StoreData>) || {};
   return {
     apps: d.apps || [],
-    templates: d.templates || [],
-    automations: d.automations || [],
-    tokens: d.tokens || [],
+    templates: (d.templates || []).map((t) => normalizeTemplate(t as unknown as Record<string, unknown>)),
+    automations: (d.automations || []).map((j) => normalizeJob(j as unknown as Record<string, unknown>)),
+    tokens: (d.tokens || []).map((tk) => normalizeToken(tk as unknown as Record<string, unknown>)),
     logs: d.logs || [],
     settings: { ...DEFAULT_SETTINGS, ...(d.settings || {}) },
     seq: d.seq || {},
@@ -139,7 +256,7 @@ function extractGhErrorMessage(status: number, bodyText: string): string {
       return extra ? `GitHub HTTP ${status}: ${parsed.message} | ${extra}` : `GitHub HTTP ${status}: ${parsed.message}`;
     }
   } catch {
-    // fallback to raw text
+    // fallback
   }
   return `GitHub HTTP ${status}: ${bodyText.slice(0, 300)}`;
 }
@@ -204,7 +321,6 @@ function clampPermissions(
         clampedCount++;
         continue;
       }
-      // unknown custom key without live grant info: pass through
       out[k] = rawVal;
       continue;
     }
@@ -238,11 +354,33 @@ function filterReposByRegex(
   return Array.from(new Set(out)).sort();
 }
 
-function computeTtlSec(tpl: TokenTemplate): number {
-  const v = Math.max(1, Number(tpl.ttl_value || 30));
-  if (tpl.ttl_unit === "seconds") return v;
-  if (tpl.ttl_unit === "hours") return v * 3600;
-  return v * 60;
+function computeTargetExpiry(tpl: TokenTemplate, nowMs = Date.now()): { expiresAtIso: string; durationSec: number } {
+  if (tpl.expiry_target === "calendar") {
+    const parsed = new Date(tpl.expires_on).getTime();
+    if (!Number.isFinite(parsed)) {
+      throw new HttpError(400, "Invalid calendar expiration date");
+    }
+    const diffSec = Math.floor((parsed - nowMs) / 1000);
+    if (diffSec < 60) {
+      throw new HttpError(400, "Calendar expiration must be at least 1 minute in the future");
+    }
+    if (tpl.expiry_mode === "auto_revoke" && diffSec > MAX_AUTO_REVOKE_SEC) {
+      throw new HttpError(400, "Native auto-revoke limit is 59 minutes; switch to Proxy Lease for multi-hour or multi-day validity");
+    }
+    if (diffSec > MAX_LEASE_SEC) {
+      throw new HttpError(400, "Maximum lease duration is 365 days");
+    }
+    return { expiresAtIso: new Date(parsed).toISOString(), durationSec: diffSec };
+  }
+
+  const durationSec = computeTtlSec(tpl.ttl_value, tpl.ttl_unit);
+  if (tpl.expiry_mode === "auto_revoke" && durationSec > MAX_AUTO_REVOKE_SEC) {
+    throw new HttpError(400, "Native auto-revoke limit is 59 minutes; switch to Proxy Lease for multi-hour or multi-day validity");
+  }
+  if (durationSec > MAX_LEASE_SEC) {
+    throw new HttpError(400, "Maximum lease duration is 365 days");
+  }
+  return { expiresAtIso: new Date(nowMs + durationSec * 1000).toISOString(), durationSec };
 }
 
 function computeNextRunIso(job: AutomationJob, from: Date): string {
@@ -251,18 +389,32 @@ function computeNextRunIso(job: AutomationJob, from: Date): string {
     const ms = job.interval_unit === "days" ? v * 86400000 : job.interval_unit === "hours" ? v * 3600000 : v * 60000;
     return new Date(from.getTime() + ms).toISOString();
   }
+  const offsetMin = Number.isFinite(job.timezone_offset_min) ? job.timezone_offset_min : 0;
   const [hh, mm] = (job.time_of_day || "09:00").split(":").map((x) => Number(x) || 0);
-  const cand = new Date(from.getTime());
-  cand.setUTCHours(hh, mm, 0, 0);
-  if (job.trigger_type === "daily") {
-    if (cand <= from) cand.setUTCDate(cand.getUTCDate() + 1);
-    return cand.toISOString();
+
+  if (job.trigger_type === "once" && job.run_date) {
+    const [y, m, d] = job.run_date.split("-").map((x) => Number(x) || 0);
+    if (y && m && d) {
+      const utcMs = Date.UTC(y, m - 1, d, hh, mm, 0, 0) + offsetMin * 60000;
+      return new Date(utcMs).toISOString();
+    }
   }
+
+  // Shift into user's local clock by subtracting timezoneOffset (JS getTimezoneOffset: UTC - local)
+  const localNowMs = from.getTime() - offsetMin * 60000;
+  const localCand = new Date(localNowMs);
+  localCand.setUTCHours(hh, mm, 0, 0);
+
+  if (job.trigger_type === "daily") {
+    if (localCand.getTime() <= localNowMs) localCand.setUTCDate(localCand.getUTCDate() + 1);
+    return new Date(localCand.getTime() + offsetMin * 60000).toISOString();
+  }
+
   const targetWd = (Number(job.weekday || 0) + 1) % 7;
-  const diff = (targetWd - cand.getUTCDay() + 7) % 7;
-  cand.setUTCDate(cand.getUTCDate() + diff);
-  if (cand <= from) cand.setUTCDate(cand.getUTCDate() + 7);
-  return cand.toISOString();
+  const diff = (targetWd - localCand.getUTCDay() + 7) % 7;
+  localCand.setUTCDate(localCand.getUTCDate() + diff);
+  if (localCand.getTime() <= localNowMs) localCand.setUTCDate(localCand.getUTCDate() + 7);
+  return new Date(localCand.getTime() + offsetMin * 60000).toISOString();
 }
 
 function uniqueTemplateName(baseName: string, existingNames: Set<string>): string {
@@ -288,6 +440,7 @@ function cloneTemplate(src: TokenTemplate, existingNames: Set<string>): TokenTem
 }
 
 async function revokeTokenUpstream(token: string, hostname: string, apiVersion: string): Promise<void> {
+  if (!token || token.startsWith("ghts_")) return;
   const res = await ghFetch(
     `${apiBase(hostname)}/installation/token`,
     { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
@@ -311,6 +464,103 @@ async function notifyWebhook(settings: GlobalSettings, payload: Record<string, u
   }
 }
 
+async function mintUpstreamGithubToken(
+  env: Env,
+  store: StoreData,
+  app: AppConfig,
+  repos: string[],
+  requestedPerms: Record<string, PermissionLevel>
+): Promise<{
+  token: string;
+  expires_at: string;
+  permissions: Record<string, string>;
+  repositories: string[];
+  clampedCount: number;
+}> {
+  if (!app.pem_encrypted) throw new HttpError(400, "GitHub App is missing PEM key");
+  if (!app.installation_id) throw new HttpError(400, "GitHub App is missing installation_id");
+
+  const encKey = getSecret(env, "ENCRYPTION_KEY");
+  const pem = await decryptSecret(app.pem_encrypted, encKey);
+  const apiVer = store.settings.api_version || env.GITHUB_API_VERSION || "2026-03-10";
+  const jwtDur = store.settings.jwt_duration_min || 5;
+
+  let grantedPerms: Record<string, GrantedLevel> | null = null;
+  try {
+    grantedPerms = await fetchInstallationPermissions(app, pem, apiVer, jwtDur);
+  } catch (e) {
+    pushLog(store, "perm_probe_skip", app.name, e instanceof Error ? e.message : String(e));
+  }
+
+  const { permissions: cleanPerms, clampedCount } = clampPermissions(requestedPerms || {}, grantedPerms);
+  const appJwt = await signGitHubAppJwt(app.client_id, pem, jwtDur);
+  const body: Record<string, unknown> = {};
+  if (repos.length) body.repositories = repos;
+  if (Object.keys(cleanPerms).length) body.permissions = cleanPerms;
+
+  const res = await ghFetch(
+    `${apiBase(app.hostname)}/app/installations/${app.installation_id}/access_tokens`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${appJwt}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    apiVer
+  );
+  if (!res.ok) {
+    throw new HttpError(res.status, extractGhErrorMessage(res.status, await res.text()));
+  }
+  const data = (await res.json()) as {
+    token: string;
+    expires_at: string;
+    permissions?: Record<string, string>;
+    repositories?: Array<{ name: string }>;
+  };
+
+  return {
+    token: data.token,
+    expires_at: data.expires_at,
+    permissions: data.permissions || cleanPerms,
+    repositories: (data.repositories || []).map((r) => r.name).length
+      ? (data.repositories || []).map((r) => r.name)
+      : repos,
+    clampedCount,
+  };
+}
+
+async function ensureFreshUpstreamForProxy(
+  env: Env,
+  store: StoreData,
+  rec: IssuedTokenRecord,
+  minRemainingMs: number
+): Promise<{ token: string; expires_at: string }> {
+  const nowMs = Date.now();
+  if (rec.upstream_token && rec.upstream_expires_at) {
+    const upExp = new Date(rec.upstream_expires_at).getTime();
+    if (Number.isFinite(upExp) && upExp - nowMs >= minRemainingMs) {
+      return { token: rec.upstream_token, expires_at: rec.upstream_expires_at };
+    }
+  }
+
+  const tpl = store.templates.find((t) => t.id === rec.template_id);
+  const app = tpl ? store.apps.find((a) => a.id === tpl.app_id) : store.apps[0];
+  if (!app || !app.pem_encrypted) {
+    throw new HttpError(500, "Associated GitHub App or PEM key not found");
+  }
+
+  const permsReq: Record<string, PermissionLevel> = {};
+  for (const [k, v] of Object.entries(rec.permissions || {})) {
+    if (v === "read" || v === "write" || v === "admin") permsReq[k] = v;
+  }
+
+  const minted = await mintUpstreamGithubToken(env, store, app, rec.repositories || [], permsReq);
+  rec.upstream_token = minted.token;
+  rec.upstream_expires_at = minted.expires_at;
+  pushLog(store, "proxy_refresh", rec.batch_name, `upstream_exp=${minted.expires_at}`);
+  await saveStore(env, store);
+  return { token: minted.token, expires_at: minted.expires_at };
+}
+
 async function issueFromTemplate(
   env: Env,
   store: StoreData,
@@ -324,10 +574,13 @@ async function issueFromTemplate(
   if (!app || !app.pem_encrypted) throw new HttpError(400, "Template must bind a GitHub App with PEM key");
   if (!app.installation_id) throw new HttpError(400, "GitHub App is missing installation_id");
 
-  const encKey = getSecret(env, "ENCRYPTION_KEY");
-  const pem = await decryptSecret(app.pem_encrypted, encKey);
   const apiVer = store.settings.api_version || env.GITHUB_API_VERSION || "2026-03-10";
-  const jwtDur = store.settings.jwt_duration_min || 5;
+
+  // Validate expiry before calling GitHub
+  let targetExpiry: { expiresAtIso: string; durationSec: number } | null = null;
+  if (tpl.expiry_mode === "proxy_lease" || tpl.expiry_mode === "auto_revoke") {
+    targetExpiry = computeTargetExpiry(tpl);
+  }
 
   // Batch naming and regex check
   store.seq[tpl.id] = (store.seq[tpl.id] || 0) + 1;
@@ -364,97 +617,87 @@ async function issueFromTemplate(
     if (!repos.length) throw new HttpError(400, "No repositories matched regex filter");
   }
 
-  // Fetch real granted permissions from GitHub installation to clamp automatically
-  let grantedPerms: Record<string, GrantedLevel> | null = null;
-  try {
-    grantedPerms = await fetchInstallationPermissions(app, pem, apiVer, jwtDur);
-  } catch (e) {
-    pushLog(store, "perm_probe_skip", app.name, e instanceof Error ? e.message : String(e));
-  }
-
-  const { permissions: cleanPerms, clampedCount } = clampPermissions(tpl.permissions || {}, grantedPerms);
-
   // Revoke previous active tokens of same template
   if (tpl.revoke_previous) {
     for (const prev of store.tokens.filter((x) => x.template_id === tpl.id && !x.revoked)) {
       try {
-        await revokeTokenUpstream(prev.token, prev.hostname, apiVer);
-        prev.revoked = true;
-        pushLog(store, "auto_revoke_prev", prev.batch_name, "Revoked before re-issue");
+        if (prev.token_kind === "proxy") {
+          if (prev.upstream_token) {
+            await revokeTokenUpstream(prev.upstream_token, prev.hostname, apiVer);
+          }
+          prev.revoked = true;
+          pushLog(store, "auto_revoke_prev", prev.batch_name, "proxy lease revoked");
+        } else {
+          await revokeTokenUpstream(prev.token, prev.hostname, apiVer);
+          prev.revoked = true;
+          pushLog(store, "auto_revoke_prev", prev.batch_name, "native token revoked");
+        }
       } catch (e) {
+        prev.revoked = true;
         pushLog(store, "revoke_error", prev.batch_name, e instanceof Error ? e.message : String(e));
       }
     }
   }
 
-  const appJwt = await signGitHubAppJwt(app.client_id, pem, jwtDur);
-  const body: Record<string, unknown> = {};
-  if (repos.length) body.repositories = repos;
-  if (Object.keys(cleanPerms).length) body.permissions = cleanPerms;
+  // Mint initial upstream native ghs_ token (validates permissions & repos immediately)
+  const minted = await mintUpstreamGithubToken(env, store, app, repos, tpl.permissions || {});
 
-  const res = await ghFetch(
-    `${apiBase(app.hostname)}/app/installations/${app.installation_id}/access_tokens`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${appJwt}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    },
-    apiVer
-  );
-  if (!res.ok) {
-    throw new HttpError(res.status, extractGhErrorMessage(res.status, await res.text()));
+  let rec: IssuedTokenRecord;
+  if (tpl.expiry_mode === "proxy_lease" && targetExpiry) {
+    rec = {
+      id: crypto.randomUUID().slice(0, 12),
+      token_kind: "proxy",
+      template_id: tpl.id,
+      template_name: tpl.name,
+      batch_name: batchName,
+      hostname: app.hostname || "api.github.com",
+      token: generateProxyToken(),
+      issued_at: nowIso(),
+      expires_at: targetExpiry.expiresAtIso,
+      auto_revoke_at: null,
+      upstream_token: minted.token,
+      upstream_expires_at: minted.expires_at,
+      permissions: minted.permissions,
+      clamped_count: minted.clampedCount || undefined,
+      repositories: minted.repositories,
+      revoked: false,
+      trigger,
+    };
+  } else {
+    const autoRevokeAt = tpl.expiry_mode === "auto_revoke" && targetExpiry ? targetExpiry.expiresAtIso : null;
+    rec = {
+      id: crypto.randomUUID().slice(0, 12),
+      token_kind: "native",
+      template_id: tpl.id,
+      template_name: tpl.name,
+      batch_name: batchName,
+      hostname: app.hostname || "api.github.com",
+      token: minted.token,
+      issued_at: nowIso(),
+      expires_at: autoRevokeAt || minted.expires_at,
+      auto_revoke_at: autoRevokeAt,
+      permissions: minted.permissions,
+      clamped_count: minted.clampedCount || undefined,
+      repositories: minted.repositories,
+      revoked: false,
+      trigger,
+    };
   }
-  const data = (await res.json()) as {
-    token: string;
-    expires_at: string;
-    permissions?: Record<string, string>;
-    repositories?: Array<{ name: string }>;
-  };
 
-  let autoRevokeAt: string | null = null;
-  let rotateUntilTs: number | null = null;
-  let nextRotateTs: number | null = null;
-  if (tpl.expiry_mode === "auto_revoke") {
-    autoRevokeAt = new Date(Date.now() + computeTtlSec(tpl) * 1000).toISOString();
-  } else if (tpl.expiry_mode === "auto_rotate") {
-    const totalSec = computeTtlSec(tpl);
-    const rotMin = Math.max(1, Math.min(55, Number(tpl.rotate_interval_min || 45)));
-    rotateUntilTs = Date.now() + totalSec * 1000;
-    nextRotateTs = Date.now() + rotMin * 60000;
-    autoRevokeAt = new Date(Date.now() + Math.min(totalSec, rotMin * 60 + 60) * 1000).toISOString();
-  }
-
-  const rec: IssuedTokenRecord = {
-    id: crypto.randomUUID().slice(0, 12),
-    template_id: tpl.id,
-    template_name: tpl.name,
-    batch_name: batchName,
-    hostname: app.hostname || "api.github.com",
-    token: data.token,
-    issued_at: nowIso(),
-    expires_at: data.expires_at,
-    auto_revoke_at: autoRevokeAt,
-    rotate_until_ts: rotateUntilTs,
-    next_rotate_ts: nextRotateTs,
-    permissions: data.permissions || cleanPerms,
-    clamped_count: clampedCount || undefined,
-    repositories: (data.repositories || []).map((r) => r.name).length ? (data.repositories || []).map((r) => r.name) : repos,
-    revoked: false,
-    trigger,
-  };
   store.tokens.unshift(rec);
   pushLog(
     store,
-    "issue",
+    rec.token_kind === "proxy" ? "proxy_issue" : "issue",
     batchName,
-    `trigger=${trigger}, repos=${rec.repositories.length || "all"}, perms=${Object.keys(rec.permissions).length}, clamped=${clampedCount}`
+    `trigger=${trigger}, kind=${rec.token_kind}, repos=${rec.repositories.length || "all"}, perms=${Object.keys(rec.permissions).length}, clamped=${minted.clampedCount}`
   );
   await notifyWebhook(store.settings, {
     event: "token_issued",
+    token_kind: rec.token_kind,
     batch_name: batchName,
     template: tpl.name,
     expires_at: rec.expires_at,
-    clamped_count: clampedCount,
+    clamped_count: minted.clampedCount,
   });
   return rec;
 }
@@ -463,15 +706,114 @@ type AppBindings = { Bindings: Env; Variables: { session: SessionData | null } }
 const app = new Hono<AppBindings>();
 type AppContext = Context<AppBindings>;
 
-// Global error handler: never leak raw plain-text Internal Server Error
 app.onError((err, c) => {
   const status: ContentfulStatusCode = err instanceof HttpError ? err.status : 500;
   const message = err instanceof Error ? err.message : String(err);
-  if (c.req.path.startsWith("/api/")) {
+  if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/proxy/")) {
     return c.json({ error: message }, status);
   }
   return c.text(message, status);
 });
+
+// ==================== PROXY LEASE ENDPOINTS (NO OAUTH COOKIE REQUIRED) ====================
+
+function extractBearerToken(req: Request): string {
+  const auth = req.headers.get("Authorization") || "";
+  const m = auth.match(/^(?:Bearer|token)\s+(.+)$/i);
+  if (m) return m[1].trim();
+  const alt = req.headers.get("X-Studio-Token");
+  return alt ? alt.trim() : "";
+}
+
+async function resolveValidProxyLease(env: Env, req: Request): Promise<{ store: StoreData; rec: IssuedTokenRecord }> {
+  const presented = extractBearerToken(req);
+  if (!presented || !presented.startsWith("ghts_")) {
+    throw new HttpError(401, "Missing or invalid Studio Proxy Token");
+  }
+  const store = await loadStore(env);
+  const rec = store.tokens.find((t) => t.token_kind === "proxy" && t.token === presented);
+  if (!rec) {
+    throw new HttpError(401, "Studio Proxy Token not found");
+  }
+  if (rec.revoked) {
+    throw new HttpError(401, "Studio Proxy Token has been revoked");
+  }
+  if (isTokenExpired(rec)) {
+    throw new HttpError(401, `Studio Proxy Token expired at ${rec.expires_at}`);
+  }
+  return { store, rec };
+}
+
+app.options("/proxy/*", (c) => {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization,Content-Type,Accept,X-GitHub-Api-Version,X-Studio-Token",
+    },
+  });
+});
+
+app.get("/proxy/token", async (c) => {
+  const { store, rec } = await resolveValidProxyLease(c.env, c.req.raw);
+  const fresh = await ensureFreshUpstreamForProxy(c.env, store, rec, 10 * 60000);
+  c.header("Cache-Control", "no-store");
+  return c.json({
+    token: fresh.token,
+    expires_at: fresh.expires_at,
+    lease_expires_at: rec.expires_at,
+    batch_name: rec.batch_name,
+    repositories: rec.repositories,
+    permissions: rec.permissions,
+  });
+});
+
+app.all("/proxy/api/*", async (c) => {
+  const { store, rec } = await resolveValidProxyLease(c.env, c.req.raw);
+  const fresh = await ensureFreshUpstreamForProxy(c.env, store, rec, 5 * 60000);
+  const reqUrl = new URL(c.req.url);
+  const subPath = reqUrl.pathname.replace(/^\/proxy\/api/, "") || "/";
+  const targetUrl = `${apiBase(rec.hostname)}${subPath}${reqUrl.search}`;
+
+  const fwdHeaders = new Headers();
+  const passthrough = [
+    "accept",
+    "content-type",
+    "if-none-match",
+    "if-modified-since",
+    "x-github-api-version",
+  ];
+  for (const h of passthrough) {
+    const v = c.req.header(h);
+    if (v) fwdHeaders.set(h, v);
+  }
+  if (!fwdHeaders.has("accept")) fwdHeaders.set("Accept", "application/vnd.github+json");
+  if (!fwdHeaders.has("x-github-api-version")) {
+    fwdHeaders.set("X-GitHub-Api-Version", store.settings.api_version || "2026-03-10");
+  }
+  fwdHeaders.set("User-Agent", "gh-token-studio-proxy");
+  fwdHeaders.set("Authorization", `Bearer ${fresh.token}`);
+
+  const method = c.req.method.toUpperCase();
+  const hasBody = method !== "GET" && method !== "HEAD";
+  const upstreamRes = await fetch(targetUrl, {
+    method,
+    headers: fwdHeaders,
+    body: hasBody ? c.req.raw.body : undefined,
+  });
+
+  const respHeaders = new Headers(upstreamRes.headers);
+  respHeaders.set("X-Studio-Lease-Expires-At", rec.expires_at);
+  respHeaders.set("Cache-Control", "no-store");
+  return new Response(upstreamRes.body, {
+    status: upstreamRes.status,
+    statusText: upstreamRes.statusText,
+    headers: respHeaders,
+  });
+});
+
+// ==================== OAUTH & SESSION ====================
 
 async function handleOAuthCallback(c: AppContext) {
   const url = new URL(c.req.url);
@@ -615,7 +957,7 @@ app.get("/api/state", async (c) => {
     apps: store.apps.map(({ pem_encrypted: _p, ...rest }) => rest),
     templates: store.templates,
     automations: store.automations,
-    issued_tokens: store.tokens,
+    issued_tokens: store.tokens.map(toPublicToken),
     logs: store.logs,
     settings: store.settings,
   });
@@ -728,27 +1070,10 @@ app.post("/api/templates", async (c) => {
   if (body.repo_exclude_regex) safeRegex(body.repo_exclude_regex);
   if (body.name_regex) safeRegex(body.name_regex);
   const store = await loadStore(c.env);
-  const item: TokenTemplate = {
-    id: crypto.randomUUID().slice(0, 12),
-    name: String(body.name).trim(),
-    app_id: String(body.app_id || ""),
-    description: String(body.description || ""),
-    naming_pattern: String(body.naming_pattern || "{template}-{date}-{seq}"),
-    name_regex: String(body.name_regex || ""),
-    expiry_mode: body.expiry_mode || "natural",
-    ttl_value: Math.max(1, Number(body.ttl_value || 30)),
-    ttl_unit: body.ttl_unit || "minutes",
-    rotate_interval_min: Math.max(1, Math.min(55, Number(body.rotate_interval_min || 45))),
-    revoke_previous: body.revoke_previous !== false,
-    repo_mode: body.repo_mode || "all",
-    repo_visibility: body.repo_visibility || "all",
-    repo_include_regex: String(body.repo_include_regex || ""),
-    repo_exclude_regex: String(body.repo_exclude_regex || ""),
-    exclude_archived: body.exclude_archived !== false,
-    exclude_forks: Boolean(body.exclude_forks),
-    repositories: Array.isArray(body.repositories) ? body.repositories : [],
-    permissions: body.permissions || {},
-  };
+  const item = normalizeTemplate({ ...body, id: crypto.randomUUID().slice(0, 12) });
+  if (item.expiry_mode === "auto_revoke" || item.expiry_mode === "proxy_lease") {
+    computeTargetExpiry(item);
+  }
   store.templates.push(item);
   pushLog(store, "template_create", item.name, `mode=${item.expiry_mode}`);
   await saveStore(c.env, store);
@@ -764,10 +1089,14 @@ app.put("/api/templates/:id", async (c) => {
   const store = await loadStore(c.env);
   const idx = store.templates.findIndex((t) => t.id === id);
   if (idx < 0) return c.json({ error: "Template not found" }, 404);
-  store.templates[idx] = { ...store.templates[idx], ...body, id };
-  pushLog(store, "template_update", store.templates[idx].name, `mode=${store.templates[idx].expiry_mode}`);
+  const updated = normalizeTemplate({ ...store.templates[idx], ...body, id });
+  if (updated.expiry_mode === "auto_revoke" || updated.expiry_mode === "proxy_lease") {
+    computeTargetExpiry(updated);
+  }
+  store.templates[idx] = updated;
+  pushLog(store, "template_update", updated.name, `mode=${updated.expiry_mode}`);
   await saveStore(c.env, store);
-  return c.json(store.templates[idx]);
+  return c.json(updated);
 });
 
 app.post("/api/templates/:id/duplicate", async (c) => {
@@ -822,27 +1151,7 @@ app.post("/api/templates/import", async (c) => {
     if (existingNames.has(name)) name = uniqueTemplateName(name, existingNames);
     else existingNames.add(name);
     const appId = appIds.has(String(b.app_id || "")) ? String(b.app_id) : defaultAppId;
-    const item: TokenTemplate = {
-      id: crypto.randomUUID().slice(0, 12),
-      name,
-      app_id: appId,
-      description: String(b.description || ""),
-      naming_pattern: String(b.naming_pattern || "{template}-{date}-{seq}"),
-      name_regex: String(b.name_regex || ""),
-      expiry_mode: b.expiry_mode === "auto_revoke" || b.expiry_mode === "auto_rotate" ? b.expiry_mode : "natural",
-      ttl_value: Math.max(1, Number(b.ttl_value || 30)),
-      ttl_unit: b.ttl_unit === "seconds" || b.ttl_unit === "hours" ? b.ttl_unit : "minutes",
-      rotate_interval_min: Math.max(1, Math.min(55, Number(b.rotate_interval_min || 45))),
-      revoke_previous: b.revoke_previous !== false,
-      repo_mode: b.repo_mode === "manual" || b.repo_mode === "regex" ? b.repo_mode : "all",
-      repo_visibility: b.repo_visibility === "private" || b.repo_visibility === "public" ? b.repo_visibility : "all",
-      repo_include_regex: String(b.repo_include_regex || ""),
-      repo_exclude_regex: String(b.repo_exclude_regex || ""),
-      exclude_archived: b.exclude_archived !== false,
-      exclude_forks: Boolean(b.exclude_forks),
-      repositories: Array.isArray(b.repositories) ? b.repositories.map(String) : [],
-      permissions: b.permissions && typeof b.permissions === "object" ? b.permissions : {},
-    };
+    const item = normalizeTemplate({ ...b, id: crypto.randomUUID().slice(0, 12), name, app_id: appId });
     store.templates.push(item);
     imported.push(item);
   }
@@ -878,7 +1187,7 @@ app.post("/api/templates/batch-generate", async (c) => {
   const errors: Array<{ id: string; error: string }> = [];
   for (const id of ids || []) {
     try {
-      results.push(await issueFromTemplate(c.env, store, id, "batch-manual", oauthTok));
+      results.push(toPublicToken(await issueFromTemplate(c.env, store, id, "batch-manual", oauthTok)));
     } catch (e) {
       errors.push({ id, error: e instanceof Error ? e.message : String(e) });
     }
@@ -891,16 +1200,43 @@ app.post("/api/templates/:id/generate", async (c) => {
   const store = await loadStore(c.env);
   const rec = await issueFromTemplate(c.env, store, c.req.param("id"), "manual", await getOAuthToken(c));
   await saveStore(c.env, store);
-  return c.json(rec);
+  return c.json(toPublicToken(rec));
 });
 
-// Tokens revoke
-app.post("/api/tokens/revoke", async (c) => {
-  const { token, hostname } = (await c.req.json()) as { token?: string; hostname?: string };
+// Tokens revoke / exchange / prune
+app.post("/api/tokens/:id/exchange", async (c) => {
   const store = await loadStore(c.env);
-  await revokeTokenUpstream(String(token), String(hostname || "api.github.com"), store.settings.api_version);
-  for (const t of store.tokens) if (t.token === token) t.revoked = true;
-  pushLog(store, "manual_revoke", String(token).slice(0, 12) + "...", "manual");
+  const rec = store.tokens.find((t) => t.id === c.req.param("id"));
+  if (!rec || rec.token_kind !== "proxy") throw new HttpError(404, "Proxy lease token not found");
+  if (rec.revoked) throw new HttpError(400, "Proxy lease token has been revoked");
+  if (isTokenExpired(rec)) throw new HttpError(400, "Proxy lease token has expired");
+  const fresh = await ensureFreshUpstreamForProxy(c.env, store, rec, 15 * 60000);
+  return c.json({
+    token: fresh.token,
+    expires_at: fresh.expires_at,
+    lease_expires_at: rec.expires_at,
+  });
+});
+
+app.post("/api/tokens/revoke", async (c) => {
+  const { id, token, hostname } = (await c.req.json()) as { id?: string; token?: string; hostname?: string };
+  const store = await loadStore(c.env);
+  const target = store.tokens.find((t) => (id && t.id === id) || (token && t.token === token));
+  if (target) {
+    if (target.token_kind === "proxy") {
+      if (target.upstream_token) {
+        await revokeTokenUpstream(target.upstream_token, target.hostname, store.settings.api_version);
+      }
+      target.revoked = true;
+    } else {
+      await revokeTokenUpstream(target.token, target.hostname, store.settings.api_version);
+      target.revoked = true;
+    }
+    pushLog(store, "manual_revoke", target.batch_name, target.token_kind);
+  } else if (token) {
+    await revokeTokenUpstream(String(token), String(hostname || "api.github.com"), store.settings.api_version);
+    pushLog(store, "manual_revoke", String(token).slice(0, 12) + "...", "manual");
+  }
   await saveStore(c.env, store);
   return c.json({ ok: true });
 });
@@ -913,11 +1249,16 @@ app.post("/api/tokens/batch-revoke", async (c) => {
   for (const t of store.tokens) {
     if (!t.revoked && set.has(t.id)) {
       try {
-        await revokeTokenUpstream(t.token, t.hostname, store.settings.api_version);
+        if (t.token_kind === "proxy") {
+          if (t.upstream_token) await revokeTokenUpstream(t.upstream_token, t.hostname, store.settings.api_version);
+        } else {
+          await revokeTokenUpstream(t.token, t.hostname, store.settings.api_version);
+        }
         t.revoked = true;
         revoked++;
       } catch {
-        // continue
+        t.revoked = true;
+        revoked++;
       }
     }
   }
@@ -926,25 +1267,23 @@ app.post("/api/tokens/batch-revoke", async (c) => {
   return c.json({ revoked });
 });
 
+app.post("/api/tokens/prune", async (c) => {
+  const store = await loadStore(c.env);
+  const nowMs = Date.now();
+  const before = store.tokens.length;
+  store.tokens = store.tokens.filter((t) => !t.revoked && !isTokenExpired(t, nowMs));
+  const removed = before - store.tokens.length;
+  pushLog(store, "tokens_prune", `${removed}`, "removed expired and revoked");
+  await saveStore(c.env, store);
+  return c.json({ removed });
+});
+
 // Automations CRUD + Run all
 app.post("/api/automations", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
   if (!body.name?.trim() || !body.template_id) return c.json({ error: "Name and template required" }, 400);
   const store = await loadStore(c.env);
-  const item: AutomationJob = {
-    id: crypto.randomUUID().slice(0, 12),
-    name: String(body.name).trim(),
-    template_id: String(body.template_id),
-    trigger_type: body.trigger_type || "interval",
-    interval_value: Math.max(1, Number(body.interval_value || 60)),
-    interval_unit: body.interval_unit || "minutes",
-    time_of_day: String(body.time_of_day || "09:00"),
-    weekday: Number(body.weekday || 0),
-    enabled: body.enabled !== false,
-    notify: body.notify !== false,
-    last_run_at: "",
-    next_run_at: "",
-  };
+  const item = normalizeJob({ ...body, id: crypto.randomUUID().slice(0, 12) });
   item.next_run_at = computeNextRunIso(item, new Date());
   store.automations.push(item);
   pushLog(store, "automation_create", item.name, `next=${item.next_run_at}`);
@@ -958,7 +1297,7 @@ app.put("/api/automations/:id", async (c) => {
   const store = await loadStore(c.env);
   const idx = store.automations.findIndex((a) => a.id === id);
   if (idx < 0) return c.json({ error: "Job not found" }, 404);
-  store.automations[idx] = { ...store.automations[idx], ...body, id };
+  store.automations[idx] = normalizeJob({ ...store.automations[idx], ...body, id });
   store.automations[idx].next_run_at = computeNextRunIso(store.automations[idx], new Date());
   await saveStore(c.env, store);
   return c.json(store.automations[idx]);
@@ -979,7 +1318,7 @@ app.post("/api/automations/:id/run", async (c) => {
   const rec = await issueFromTemplate(c.env, store, job.template_id, `manual-job:${job.name}`, await getOAuthToken(c));
   job.last_run_at = nowIso();
   await saveStore(c.env, store);
-  return c.json(rec);
+  return c.json(toPublicToken(rec));
 });
 
 app.post("/api/automations/run-all", async (c) => {
@@ -991,7 +1330,7 @@ app.post("/api/automations/run-all", async (c) => {
     try {
       const rec = await issueFromTemplate(c.env, store, job.template_id, `batch-job:${job.name}`, oauthTok);
       job.last_run_at = nowIso();
-      results.push(rec);
+      results.push(toPublicToken(rec));
     } catch (e) {
       errors.push({ job: job.name, error: e instanceof Error ? e.message : String(e) });
     }
@@ -1031,18 +1370,7 @@ export default {
     let dirty = false;
 
     for (const tok of store.tokens.filter((x) => !x.revoked)) {
-      if (tok.next_rotate_ts && tok.rotate_until_ts && nowTs >= tok.next_rotate_ts && nowTs < tok.rotate_until_ts) {
-        tok.next_rotate_ts = null;
-        try {
-          const next = await issueFromTemplate(env, store, tok.template_id, "cron-rotate");
-          next.rotate_until_ts = tok.rotate_until_ts;
-          dirty = true;
-        } catch (e) {
-          pushLog(store, "cron_rotate_error", tok.batch_name, e instanceof Error ? e.message : String(e));
-          dirty = true;
-        }
-      }
-      if (tok.auto_revoke_at && !tok.revoked && nowTs >= new Date(tok.auto_revoke_at).getTime()) {
+      if (tok.auto_revoke_at && nowTs >= new Date(tok.auto_revoke_at).getTime()) {
         try {
           await revokeTokenUpstream(tok.token, tok.hostname, store.settings.api_version);
           tok.revoked = true;
@@ -1060,7 +1388,12 @@ export default {
       if (!job.enabled) continue;
       if (!job.next_run_at || nowTs >= new Date(job.next_run_at).getTime()) {
         job.last_run_at = nowIso();
-        job.next_run_at = computeNextRunIso(job, now);
+        if (job.trigger_type === "once") {
+          job.enabled = false;
+          job.next_run_at = "";
+        } else {
+          job.next_run_at = computeNextRunIso(job, now);
+        }
         dirty = true;
         try {
           await issueFromTemplate(env, store, job.template_id, `cron:${job.name}`);
