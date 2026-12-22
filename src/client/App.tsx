@@ -155,6 +155,7 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 export default function App() {
   const { colorMode, setColorMode } = useTheme();
   const [authLoading, setAuthLoading] = useState(true);
+  const [authRedirecting, setAuthRedirecting] = useState(false);
   const [user, setUser] = useState<UserInfo | null>(null);
   const [nav, setNav] = useState<NavKey>("templates");
   const [state, setState] = useState<StudioState>({
@@ -635,14 +636,18 @@ export default function App() {
               Serverless Cloudflare Workers 控制台。请使用已列入白名单的 GitHub 账号登录后管理预设模板、批量签发与自动吊销。
             </Text>
             <Button
-              as="a"
-              href="/auth/login"
               variant="primary"
               size="large"
               leadingVisual={LockIcon}
               block
+              disabled={authRedirecting}
+              onClick={() => {
+                if (authRedirecting) return;
+                setAuthRedirecting(true);
+                window.location.assign("/auth/login");
+              }}
             >
-              Sign in with GitHub
+              {authRedirecting ? "正在前往 GitHub 授权..." : "Sign in with GitHub"}
             </Button>
           </Stack>
         </div>

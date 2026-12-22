@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import type {
   AppConfig,
@@ -317,58 +317,41 @@ async function issueFromTemplate(
   return rec;
 }
 
-const app = new Hono<{ Bindings: Env; Variables: { session: SessionData | null } }>();
+type AppBindings = { Bindings: Env; Variables: { session: SessionData | null } };
+const app = new Hono<AppBindings>();
+type AppContext = Context<AppBindings>;
 
-// 会话解析中间件
-app.use("*", async (c, next) => {
-  if (c.env.DEV_BYPASS_AUTH === "true") {
-    c.set("session", {
-      user: { login: (c.env.ALLOWED_GITHUB_USERS || "jiozhaoyue").split(",")[0].trim(), avatar_url: "", name: "Local Dev" },
-      exp: Date.now() + 86400000,
-    });
-    return next();
+async function handleOAuthCallback(c: AppContext) {
+  const url = new URL(c.req.url);
+  const origin = url.origin;
+  const oauthError = url.searchParams.get("error");
+  if (oauthError) {
+    return c.text(`GitHub OAuth 授权失败: ${oauthError} ${url.searchParams.get("error_description") || ""}`.trim(), 400);
   }
-  const cookie = getCookie(c, "gh_studio_session");
-  if (cookie && c.env.SESSION_SECRET) {
-    const sess = await verifySession<SessionData>(cookie, c.env.SESSION_SECRET);
-    c.set("session", sess);
-  } else {
-    c.set("session", null);
-  }
-  return next();
-});
-
-// GitHub OAuth 登录
-app.get("/auth/login", (c) => {
-  if (!c.env.GITHUB_OAUTH_CLIENT_ID) return c.text("未配置 GITHUB_OAUTH_CLIENT_ID", 500);
-  const state = crypto.randomUUID();
-  const origin = new URL(c.req.url).origin;
-  setCookie(c, "gh_oauth_state", state, { httpOnly: true, secure: origin.startsWith("https"), sameSite: "Lax", path: "/", maxAge: 600 });
-  const redirect = new URL("https://github.com/login/oauth/authorize");
-  redirect.searchParams.set("client_id", c.env.GITHUB_OAUTH_CLIENT_ID);
-  redirect.searchParams.set("redirect_uri", `${origin}/auth/callback`);
-  redirect.searchParams.set("scope", "read:user repo");
-  redirect.searchParams.set("state", state);
-  return c.redirect(redirect.toString());
-});
-
-app.get("/auth/callback", async (c) => {
-  const code = c.req.query("code");
-  const state = c.req.query("state");
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
   const savedState = getCookie(c, "gh_oauth_state");
   deleteCookie(c, "gh_oauth_state", { path: "/" });
-  if (!code || !state || state !== savedState) return c.text("OAuth state 校验失败", 400);
+  if (!code || !state || !savedState || state !== savedState) {
+    return c.text("OAuth state 校验失败：请确认浏览器允许 Cookie，且回调地址为 /auth/callback", 400);
+  }
 
-  const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({
-      client_id: c.env.GITHUB_OAUTH_CLIENT_ID,
-      client_secret: c.env.GITHUB_OAUTH_CLIENT_SECRET,
-      code,
-    }),
-  });
-  const tokenJson = (await tokenRes.json()) as { access_token?: string; error_description?: string };
+  let tokenJson: { access_token?: string; error_description?: string };
+  try {
+    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: c.env.GITHUB_OAUTH_CLIENT_ID,
+        client_secret: c.env.GITHUB_OAUTH_CLIENT_SECRET,
+        code,
+        redirect_uri: `${origin}/auth/callback`,
+      }),
+    });
+    tokenJson = (await tokenRes.json()) as { access_token?: string; error_description?: string };
+  } catch (e) {
+    return c.text(`OAuth 换取令牌请求异常: ${e instanceof Error ? e.message : String(e)}`, 502);
+  }
   if (!tokenJson.access_token) return c.text(`OAuth 换取令牌失败: ${tokenJson.error_description || "unknown"}`, 400);
 
   const userRes = await ghFetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${tokenJson.access_token}` } }, "2026-03-10");
@@ -393,7 +376,6 @@ app.get("/auth/callback", async (c) => {
     },
     sessSecret
   );
-  const origin = new URL(c.req.url).origin;
   setCookie(c, "gh_studio_session", sessionToken, {
     httpOnly: true,
     secure: origin.startsWith("https"),
@@ -401,8 +383,57 @@ app.get("/auth/callback", async (c) => {
     path: "/",
     maxAge: 7 * 86400,
   });
+  c.header("Cache-Control", "no-store");
   return c.redirect("/");
+}
+
+// 会话解析中间件
+app.use("*", async (c, next) => {
+  if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/auth/")) {
+    c.header("Cache-Control", "no-store");
+  }
+  if (c.env.DEV_BYPASS_AUTH === "true") {
+    c.set("session", {
+      user: { login: (c.env.ALLOWED_GITHUB_USERS || "jiozhaoyue").split(",")[0].trim(), avatar_url: "", name: "Local Dev" },
+      exp: Date.now() + 86400000,
+    });
+    return next();
+  }
+  const cookie = getCookie(c, "gh_studio_session");
+  if (cookie && c.env.SESSION_SECRET) {
+    try {
+      const sess = await verifySession<SessionData>(cookie, c.env.SESSION_SECRET);
+      c.set("session", sess);
+    } catch {
+      c.set("session", null);
+    }
+  } else {
+    c.set("session", null);
+  }
+  return next();
 });
+
+// GitHub OAuth 登录
+app.get("/auth/login", async (c) => {
+  const url = new URL(c.req.url);
+  if (url.searchParams.has("code") && url.searchParams.has("state")) {
+    return handleOAuthCallback(c);
+  }
+  if (c.get("session")) return c.redirect("/");
+  if (!c.env.GITHUB_OAUTH_CLIENT_ID) return c.text("未配置 GITHUB_OAUTH_CLIENT_ID", 500);
+  const state = crypto.randomUUID();
+  const origin = url.origin;
+  setCookie(c, "gh_oauth_state", state, { httpOnly: true, secure: origin.startsWith("https"), sameSite: "Lax", path: "/", maxAge: 600 });
+  const redirect = new URL("https://github.com/login/oauth/authorize");
+  redirect.searchParams.set("client_id", c.env.GITHUB_OAUTH_CLIENT_ID);
+  redirect.searchParams.set("redirect_uri", `${origin}/auth/callback`);
+  redirect.searchParams.set("scope", "read:user repo");
+  redirect.searchParams.set("state", state);
+  return c.redirect(redirect.toString());
+});
+
+app.get("/auth/callback", (c) => handleOAuthCallback(c));
+app.get("/auth/callback/", (c) => handleOAuthCallback(c));
 
 app.post("/auth/logout", (c) => {
   deleteCookie(c, "gh_studio_session", { path: "/" });
@@ -723,6 +754,10 @@ app.put("/api/settings", async (c) => {
 });
 
 // 静态前端资源托管
+app.get("/", (c) => {
+  if (c.req.query("code") && c.req.query("state")) return handleOAuthCallback(c);
+  return c.env.ASSETS.fetch(c.req.raw);
+});
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
 export default {

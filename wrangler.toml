@@ -9,11 +9,11 @@ not_found_handling = "single-page-application"
 
 [[kv_namespaces]]
 binding = "GH_TOKEN_KV"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "88828037df5c4bd6aca5d4c1c9d676b5"
 
 [triggers]
 crons = ["*/1 * * * *"]
 
 [vars]
-ALLOWED_GITHUB_USERS = "your-github-username"
+ALLOWED_GITHUB_USERS = "jiozhaoyue"
 GITHUB_API_VERSION = "2026-03-10"
