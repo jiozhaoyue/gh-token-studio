@@ -63,6 +63,7 @@ import {
   type TokenTemplate,
   type UserInfo,
 } from "../shared/types";
+import { MESSAGES, PERM_LABELS_ZH, detectInitialLocale, persistLocale, type Locale } from "./i18n";
 
 type NavKey = "templates" | "tokens" | "automations" | "apps" | "settings";
 
@@ -160,6 +161,12 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export default function App() {
   const { colorMode, setColorMode } = useTheme();
+  const [locale, setLocale] = useState<Locale>(() => detectInitialLocale());
+  const t = MESSAGES[locale];
+  const switchLocale = (next: Locale) => {
+    setLocale(next);
+    persistLocale(next);
+  };
   const [authLoading, setAuthLoading] = useState(true);
   const [authRedirecting, setAuthRedirecting] = useState(false);
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -281,6 +288,7 @@ export default function App() {
       return (
         p.key.toLowerCase().includes(q) ||
         p.label.toLowerCase().includes(q) ||
+        (PERM_LABELS_ZH[p.key] || "").toLowerCase().includes(q) ||
         p.desc.toLowerCase().includes(q)
       );
     });
@@ -297,7 +305,7 @@ export default function App() {
   const copyText = async (text: string, tag: string) => {
     await navigator.clipboard.writeText(text);
     setCopiedId(tag);
-    flash("success", "已复制到剪贴板");
+    flash("success", t.copied);
     setTimeout(() => setCopiedId((cur) => (cur === tag ? "" : cur)), 1800);
   };
 
@@ -348,7 +356,7 @@ export default function App() {
       });
       setShowTplEditor(false);
       await refreshState();
-      flash("success", `已另存为副本 ${copyName}`);
+      flash("success", t.msgTplSavedCopy(copyName));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -376,10 +384,10 @@ export default function App() {
       const payload = { ...tplForm, permissions: mergedPerms, repositories: finalRepos };
       if (editingTplId) {
         await apiJson(`/api/templates/${editingTplId}`, { method: "PUT", body: JSON.stringify(payload) });
-        flash("success", `已更新模板「${tplForm.name}」`);
+        flash("success", t.msgTplUpdated(tplForm.name));
       } else {
         await apiJson("/api/templates", { method: "POST", body: JSON.stringify(payload) });
-        flash("success", `已创建模板「${tplForm.name}」`);
+        flash("success", t.msgTplCreated(tplForm.name));
       }
       setShowTplEditor(false);
       await refreshState();
@@ -464,7 +472,7 @@ export default function App() {
       const rec = await apiJson<IssuedTokenRecord>(`/api/templates/${id}/generate`, { method: "POST" });
       await refreshState();
       setNav("tokens");
-      flash("success", `已签发 ${rec.batch_name} · ${rec.expires_at}${rec.clamped_count ? ` · 自动降级 ${rec.clamped_count} 项` : ""}`);
+      flash("success", t.msgTokenIssued(rec.batch_name, rec.expires_at, rec.clamped_count));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -486,7 +494,7 @@ export default function App() {
       setNav("tokens");
       flash(
         res.errors.length ? "info" : "success",
-        `批量签发完成：成功 ${res.results.length} 枚，失败 ${res.errors.length} 枚${res.errors.length ? " · " + res.errors[0].error : ""}`
+        t.msgBatchGen(res.results.length, res.errors.length, res.errors[0]?.error)
       );
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
@@ -506,7 +514,7 @@ export default function App() {
       });
       setSelectedTplIds(new Set());
       await refreshState();
-      flash("success", `已批量删除 ${res.deleted} 个模板`);
+      flash("success", t.msgTplBatchDel(res.deleted));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -519,7 +527,7 @@ export default function App() {
     try {
       const copy = await apiJson<TokenTemplate>(`/api/templates/${id}/duplicate`, { method: "POST" });
       await refreshState();
-      flash("success", `已复制模板 ${copy.name}`);
+      flash("success", t.msgTplCopied(copy.name));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -538,7 +546,7 @@ export default function App() {
       });
       setSelectedTplIds(new Set());
       await refreshState();
-      flash("success", `已批量复制 ${res.created.length} 个模板`);
+      flash("success", t.msgTplBatchDup(res.created.length));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -555,7 +563,7 @@ export default function App() {
         body: JSON.stringify(raw),
       });
       await refreshState();
-      flash("success", `已导入 ${res.imported} 个模板`);
+      flash("success", t.msgTplImported(res.imported));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -585,7 +593,7 @@ export default function App() {
         body: JSON.stringify({ token: tok.token, hostname: tok.hostname }),
       });
       await refreshState();
-      flash("success", `已吊销 ${tok.batch_name}`);
+      flash("success", t.msgTokenRevoked(tok.batch_name));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -604,7 +612,7 @@ export default function App() {
       });
       setSelectedTokenIds(new Set());
       await refreshState();
-      flash("success", `已批量吊销 ${res.revoked} 枚 Token`);
+      flash("success", t.msgBatchRevoked(res.revoked));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -618,10 +626,10 @@ export default function App() {
     try {
       if (appForm.id) {
         await apiJson(`/api/apps/${appForm.id}`, { method: "PUT", body: JSON.stringify(appForm) });
-        flash("success", `已更新 App「${appForm.name}」`);
+        flash("success", t.msgAppUpdated(appForm.name));
       } else {
         await apiJson("/api/apps", { method: "POST", body: JSON.stringify(appForm) });
-        flash("success", `已保存 App「${appForm.name}」`);
+        flash("success", t.msgAppSaved(appForm.name));
       }
       setAppForm(EMPTY_APP);
       setDetectedInstalls([]);
@@ -652,7 +660,7 @@ export default function App() {
       if (list.length === 1) {
         setAppForm((prev) => ({ ...prev, installation_id: list[0].id }));
       }
-      flash("info", `检测到 ${list.length} 个 Installation`);
+      flash("info", t.msgDetectedInstalls(list.length));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -665,7 +673,7 @@ export default function App() {
     try {
       await apiJson(`/api/apps/${id}`, { method: "DELETE" });
       await refreshState();
-      flash("success", "已删除 App 配置");
+      flash("success", t.msgAppDeleted);
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -680,7 +688,7 @@ export default function App() {
       await apiJson("/api/automations", { method: "POST", body: JSON.stringify(jobForm) });
       setJobForm(EMPTY_JOB(state.templates[0]?.id || ""));
       await refreshState();
-      flash("success", "已创建定时自动化任务");
+      flash("success", t.msgJobCreated);
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -698,7 +706,7 @@ export default function App() {
     try {
       const rec = await apiJson<IssuedTokenRecord>(`/api/automations/${job.id}/run`, { method: "POST" });
       await refreshState();
-      flash("success", `任务「${job.name}」已立即签发 ${rec.batch_name}`);
+      flash("success", t.msgJobRan(job.name, rec.batch_name));
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -716,7 +724,7 @@ export default function App() {
       await refreshState();
       flash(
         res.errors.length ? "info" : "success",
-        `执行完成：成功 ${res.results.length} 项，失败 ${res.errors.length} 项${res.errors.length ? " · " + res.errors[0].error : ""}`
+        t.msgRunAll(res.results.length, res.errors.length, res.errors[0]?.error)
       );
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
@@ -740,7 +748,7 @@ export default function App() {
         body: JSON.stringify({ ...settingsForm, webhook_headers: headers }),
       });
       await refreshState();
-      flash("success", "全局设置已保存");
+      flash("success", t.msgSettingsSaved);
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -758,7 +766,7 @@ export default function App() {
       <Stack align="center" justify="center" style={{ minHeight: "100vh" }} gap="normal">
         <Spinner size="large" />
         <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-          正在校验 GitHub 会话...
+          {t.checkingSession}
         </Text>
       </Stack>
     );
@@ -779,7 +787,7 @@ export default function App() {
               GitHub App Token Studio
             </Heading>
             <Text as="p" size="small" style={{ color: "var(--fgColor-muted)", textAlign: "center" }}>
-              GitHub App Token 管理台
+              {t.loginSubtitle}
             </Text>
             <Button
               variant="primary"
@@ -793,7 +801,7 @@ export default function App() {
                 window.location.assign("/auth/login");
               }}
             >
-              {authRedirecting ? "正在前往 GitHub 授权..." : "Sign in with GitHub"}
+              {authRedirecting ? t.redirectingGithub : t.signInGithub}
             </Button>
           </Stack>
         </div>
@@ -815,13 +823,23 @@ export default function App() {
           <Header.Link href="#" onClick={(e) => { e.preventDefault(); setNav("templates"); }}>
             <MarkGithubIcon size={28} />
             <Text weight="semibold" style={{ marginLeft: "10px", fontSize: "15px" }}>
-              Developer settings
+              {t.devSettings}
             </Text>
             <Text style={{ margin: "0 8px", opacity: 0.5 }}>/</Text>
             <Text weight="semibold">GitHub App Token Studio</Text>
           </Header.Link>
         </Header.Item>
         <Header.Item full />
+        <Header.Item>
+          <SegmentedControl
+            aria-label="Language"
+            size="small"
+            onChange={(idx) => switchLocale(idx === 0 ? "zh" : "en")}
+          >
+            <SegmentedControl.Button selected={locale === "zh"}>中</SegmentedControl.Button>
+            <SegmentedControl.Button selected={locale === "en"}>EN</SegmentedControl.Button>
+          </SegmentedControl>
+        </Header.Item>
         <Header.Item>
           <SegmentedControl
             aria-label="Theme mode"
@@ -851,7 +869,7 @@ export default function App() {
         </Header.Item>
         <Header.Item>
           <Button size="small" variant="invisible" leadingVisual={SignOutIcon} onClick={logout} style={{ color: "inherit" }}>
-            Sign out
+            {t.signOut}
           </Button>
         </Header.Item>
       </Header>
@@ -859,13 +877,13 @@ export default function App() {
       <PageLayout containerWidth="xlarge" padding="normal">
         <PageLayout.Pane position="start" width="small" divider="line" sticky>
           <NavList aria-label="Developer settings navigation">
-            <NavList.Group title="Fine-grained App Tokens">
+            <NavList.Group title={t.navGroupTokens}>
               <NavList.Item
                 aria-current={nav === "templates" ? "page" : undefined}
                 onClick={() => { setNav("templates"); setShowTplEditor(false); }}
               >
                 <NavList.LeadingVisual><KeyIcon /></NavList.LeadingVisual>
-                Token templates
+                {t.navTemplates}
                 <NavList.TrailingVisual>
                   <CounterLabel>{state.templates.length}</CounterLabel>
                 </NavList.TrailingVisual>
@@ -875,7 +893,7 @@ export default function App() {
                 onClick={() => setNav("tokens")}
               >
                 <NavList.LeadingVisual><ShieldCheckIcon /></NavList.LeadingVisual>
-                Active tokens
+                {t.navTokens}
                 <NavList.TrailingVisual>
                   <CounterLabel>{activeTokens.length}</CounterLabel>
                 </NavList.TrailingVisual>
@@ -885,14 +903,14 @@ export default function App() {
                 onClick={() => setNav("automations")}
               >
                 <NavList.LeadingVisual><WorkflowIcon /></NavList.LeadingVisual>
-                Automations
+                {t.navAutomations}
                 <NavList.TrailingVisual>
                   <CounterLabel>{state.automations.length}</CounterLabel>
                 </NavList.TrailingVisual>
               </NavList.Item>
             </NavList.Group>
             <NavList.Divider />
-            <NavList.Group title="Configuration">
+            <NavList.Group title={t.navGroupConfig}>
               <NavList.Item
                 aria-current={nav === "apps" ? "page" : undefined}
                 onClick={() => setNav("apps")}
@@ -908,7 +926,7 @@ export default function App() {
                 onClick={() => setNav("settings")}
               >
                 <NavList.LeadingVisual><GearIcon /></NavList.LeadingVisual>
-                Settings &amp; Audit
+                {t.navSettings}
               </NavList.Item>
             </NavList.Group>
           </NavList>
@@ -918,7 +936,7 @@ export default function App() {
           <Stack gap="normal">
             {notice && (
               <Banner
-                title={notice.variant === "critical" ? "操作失败" : notice.variant === "success" ? "已完成" : "提示"}
+                title={notice.variant === "critical" ? t.noticeError : notice.variant === "success" ? t.noticeSuccess : t.noticeInfo}
                 description={notice.text}
                 variant={notice.variant}
                 onDismiss={() => setNotice(null)}
@@ -930,11 +948,11 @@ export default function App() {
               <Stack gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">Token templates</PageHeader.Title>
+                    <PageHeader.Title as="h2">{t.tplTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
                   <PageHeader.Actions>
                     <Button variant="primary" leadingVisual={PlusIcon} onClick={openCreateTemplate}>
-                      New template
+                      {t.tplNew}
                     </Button>
                   </PageHeader.Actions>
 
@@ -954,8 +972,8 @@ export default function App() {
                         />
                         <Text size="small" weight="semibold">
                           {selectedTplIds.size > 0
-                            ? `已选 ${selectedTplIds.size} / ${state.templates.length} 个模板`
-                            : `${state.templates.length} 个预设模板`}
+                            ? t.tplSelectedCount(selectedTplIds.size, state.templates.length)
+                            : t.tplTotalCount(state.templates.length)}
                         </Text>
                       </Stack>
                       <Stack direction="horizontal" gap="condensed" wrap="wrap">
@@ -966,7 +984,7 @@ export default function App() {
                           disabled={!selectedTplIds.size || busy}
                           onClick={batchGenerateTemplates}
                         >
-                          Batch generate{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
+                          {t.tplBatchGenerate}{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
                         </Button>
                         <Button
                           size="small"
@@ -974,7 +992,7 @@ export default function App() {
                           disabled={!selectedTplIds.size || busy}
                           onClick={batchDuplicateTemplates}
                         >
-                          Batch duplicate{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
+                          {t.tplBatchDuplicate}{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
                         </Button>
                         <Button
                           size="small"
@@ -982,7 +1000,7 @@ export default function App() {
                           disabled={busy}
                           onClick={() => document.getElementById("import-tpl-input")?.click()}
                         >
-                          Import JSON
+                          {t.tplImportJson}
                         </Button>
                         <input
                           id="import-tpl-input"
@@ -1001,7 +1019,7 @@ export default function App() {
                           disabled={!state.templates.length}
                           onClick={exportSelectedTemplates}
                         >
-                          Export JSON
+                          {t.tplExportJson}
                         </Button>
                         <Button
                           size="small"
@@ -1010,7 +1028,7 @@ export default function App() {
                           disabled={!selectedTplIds.size || busy}
                           onClick={batchDeleteTemplates}
                         >
-                          Batch delete{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
+                          {t.tplBatchDelete}{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
                         </Button>
                       </Stack>
                     </Stack>
@@ -1020,13 +1038,13 @@ export default function App() {
                     <Stack align="center" gap="condensed" style={{ padding: "40px 16px" }}>
                       <KeyIcon size={32} />
                       <Heading as="h3" style={{ fontSize: "16px" }}>
-                        暂无 Token 模板
+                        {t.tplEmptyTitle}
                       </Heading>
                       <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                        请先在左侧 GitHub Apps 添加 App 与私钥，再新建模板。
+                        {t.tplEmptyDesc}
                       </Text>
                       <Button variant="primary" size="small" onClick={openCreateTemplate}>
-                        New template
+                        {t.tplNew}
                       </Button>
                     </Stack>
                   ) : (
@@ -1053,19 +1071,19 @@ export default function App() {
                                   <Text weight="semibold" style={{ fontSize: "15px" }}>
                                     {tpl.name}
                                   </Text>
-                                  <Label variant="accent">{app?.name || "未绑定 App"}</Label>
+                                  <Label variant="accent">{app?.name || t.tplUnboundApp}</Label>
                                   <Label variant={tpl.expiry_mode === "natural" ? "secondary" : tpl.expiry_mode === "auto_revoke" ? "attention" : "done"}>
                                     {tpl.expiry_mode === "natural"
-                                      ? "Natural 1h"
+                                      ? t.tplModeNatural
                                       : tpl.expiry_mode === "auto_revoke"
-                                        ? `Auto-revoke ${tpl.ttl_value}${tpl.ttl_unit[0]}`
-                                        : `Auto-rotate ${tpl.ttl_value}${tpl.ttl_unit[0]} / ${tpl.rotate_interval_min}m`}
+                                        ? `${t.tplModeAutoRevoke} ${tpl.ttl_value}${tpl.ttl_unit[0]}`
+                                        : `${t.tplModeAutoRotate} ${tpl.ttl_value}${tpl.ttl_unit[0]} / ${tpl.rotate_interval_min}m`}
                                   </Label>
                                   <Label variant="secondary">
                                     {tpl.repo_mode === "all"
-                                      ? "All repos"
+                                      ? t.tplAllRepos
                                       : tpl.repo_mode === "manual"
-                                        ? `${tpl.repositories.length} repos`
+                                        ? t.tplRepoCount(tpl.repositories.length)
                                         : tpl.repo_include_regex || "*"}
                                   </Label>
                                 </Stack>
@@ -1096,7 +1114,7 @@ export default function App() {
                                 disabled={busy}
                                 onClick={() => generateSingleTemplate(tpl.id)}
                               >
-                                Generate token
+                                {t.tplGenerate}
                               </Button>
                               <Button
                                 size="small"
@@ -1104,10 +1122,10 @@ export default function App() {
                                 disabled={busy}
                                 onClick={() => duplicateSingleTemplate(tpl.id)}
                               >
-                                Duplicate
+                                {t.tplDuplicate}
                               </Button>
                               <Button size="small" onClick={() => openEditTemplate(tpl)}>
-                                Edit
+                                {t.tplEdit}
                               </Button>
                             </Stack>
                           </Stack>
@@ -1125,18 +1143,18 @@ export default function App() {
                 <PageHeader>
                   <PageHeader.TitleArea>
                     <PageHeader.Title as="h2">
-                      {editingTplId ? `Edit template: ${tplForm.name}` : "New fine-grained App token template"}
+                      {editingTplId ? `${t.tplEditTitle}: ${tplForm.name}` : t.tplNewTitle}
                     </PageHeader.Title>
                   </PageHeader.TitleArea>
                   <PageHeader.Actions>
-                    <Button onClick={() => setShowTplEditor(false)}>Cancel</Button>
+                    <Button onClick={() => setShowTplEditor(false)}>{t.tplCancel}</Button>
                     {editingTplId && (
                       <Button disabled={busy || !tplForm.name.trim()} onClick={saveTemplateAsCopy}>
-                        Save as copy
+                        {t.tplSaveAsCopy}
                       </Button>
                     )}
                     <Button variant="primary" disabled={busy || !tplForm.name.trim()} onClick={saveTemplate}>
-                      Save template
+                      {t.tplSave}
                     </Button>
                   </PageHeader.Actions>
                 </PageHeader>
@@ -1144,22 +1162,22 @@ export default function App() {
                 {/* Basic Info */}
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">General &amp; Naming Rules</Text>
+                    <Text weight="semibold">{t.tplSecGeneral}</Text>
                   </div>
                   <div style={{ padding: "16px" }}>
                     <Stack gap="normal">
                       <Stack direction="horizontal" gap="normal" wrap="wrap">
                         <FormControl required style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>Template name</FormControl.Label>
+                          <FormControl.Label>{t.tplFieldName}</FormControl.Label>
                           <TextInput
                             block
                             value={tplForm.name}
                             onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })}
-                            placeholder="例如: ops-ci-write"
+                            placeholder={t.tplNamePlaceholder}
                           />
                         </FormControl>
                         <FormControl required style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>GitHub App</FormControl.Label>
+                          <FormControl.Label>{t.tplFieldApp}</FormControl.Label>
                           <Select
                             block
                             value={tplForm.app_id}
@@ -1169,7 +1187,7 @@ export default function App() {
                               void loadAppGrantedPerms(nextAppId);
                             }}
                           >
-                            <Select.Option value="">Select App</Select.Option>
+                            <Select.Option value="">{t.tplSelectApp}</Select.Option>
                             {state.apps.map((a) => (
                               <Select.Option key={a.id} value={a.id}>
                                 {a.name} · {a.client_id}
@@ -1180,18 +1198,18 @@ export default function App() {
                       </Stack>
 
                       <FormControl>
-                        <FormControl.Label>Description</FormControl.Label>
+                        <FormControl.Label>{t.tplFieldDesc}</FormControl.Label>
                         <TextInput
                           block
                           value={tplForm.description}
                           onChange={(e) => setTplForm({ ...tplForm, description: e.target.value })}
-                          placeholder="Optional"
+                          placeholder={t.tplDescPlaceholder}
                         />
                       </FormControl>
 
                       <Stack direction="horizontal" gap="normal" wrap="wrap">
                         <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>Batch naming pattern</FormControl.Label>
+                          <FormControl.Label>{t.tplFieldPattern}</FormControl.Label>
                           <TextInput
                             block
                             value={tplForm.naming_pattern}
@@ -1199,11 +1217,11 @@ export default function App() {
                             placeholder="{template}-{date}-{seq}"
                           />
                           <FormControl.Caption>
-                            支持占位符: {"{template}"}, {"{date}"}, {"{time}"}, {"{seq}"}
+                            {t.tplPatternCaption}
                           </FormControl.Caption>
                         </FormControl>
                         <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>Batch name regex</FormControl.Label>
+                          <FormControl.Label>{t.tplFieldNameRegex}</FormControl.Label>
                           <TextInput
                             block
                             value={tplForm.name_regex}
@@ -1221,14 +1239,14 @@ export default function App() {
                   <div style={cardHeaderStyle}>
                     <Stack direction="horizontal" align="center" gap="condensed">
                       <ClockIcon />
-                      <Text weight="semibold">Expiration &amp; Lifecycle</Text>
+                      <Text weight="semibold">{t.tplSecLifecycle}</Text>
                     </Stack>
                   </div>
                   <div style={{ padding: "16px" }}>
                     <Stack gap="normal">
                       <Stack direction="horizontal" gap="normal" wrap="wrap">
                         <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>Expiration mode</FormControl.Label>
+                          <FormControl.Label>{t.tplFieldExpiryMode}</FormControl.Label>
                           <Select
                             block
                             value={tplForm.expiry_mode}
@@ -1236,16 +1254,16 @@ export default function App() {
                               setTplForm({ ...tplForm, expiry_mode: e.target.value as TokenTemplate["expiry_mode"] })
                             }
                           >
-                            <Select.Option value="natural">Natural 1h</Select.Option>
-                            <Select.Option value="auto_revoke">Auto-revoke</Select.Option>
-                            <Select.Option value="auto_rotate">Auto-rotate</Select.Option>
+                            <Select.Option value="natural">{t.tplOptNatural}</Select.Option>
+                            <Select.Option value="auto_revoke">{t.tplOptAutoRevoke}</Select.Option>
+                            <Select.Option value="auto_rotate">{t.tplOptAutoRotate}</Select.Option>
                           </Select>
                         </FormControl>
 
                         {tplForm.expiry_mode !== "natural" && (
                           <>
                             <FormControl style={{ width: "130px" }}>
-                              <FormControl.Label>Duration</FormControl.Label>
+                              <FormControl.Label>{t.tplFieldDuration}</FormControl.Label>
                               <TextInput
                                 block
                                 type="number"
@@ -1255,7 +1273,7 @@ export default function App() {
                               />
                             </FormControl>
                             <FormControl style={{ width: "140px" }}>
-                              <FormControl.Label>Unit</FormControl.Label>
+                              <FormControl.Label>{t.tplFieldUnit}</FormControl.Label>
                               <Select
                                 block
                                 value={tplForm.ttl_unit}
@@ -1263,9 +1281,9 @@ export default function App() {
                                   setTplForm({ ...tplForm, ttl_unit: e.target.value as TokenTemplate["ttl_unit"] })
                                 }
                               >
-                                <Select.Option value="seconds">Seconds</Select.Option>
-                                <Select.Option value="minutes">Minutes</Select.Option>
-                                <Select.Option value="hours">Hours</Select.Option>
+                                <Select.Option value="seconds">{t.tplUnitSeconds}</Select.Option>
+                                <Select.Option value="minutes">{t.tplUnitMinutes}</Select.Option>
+                                <Select.Option value="hours">{t.tplUnitHours}</Select.Option>
                               </Select>
                             </FormControl>
                           </>
@@ -1273,7 +1291,7 @@ export default function App() {
 
                         {tplForm.expiry_mode === "auto_rotate" && (
                           <FormControl style={{ width: "170px" }}>
-                            <FormControl.Label>Rotate interval min</FormControl.Label>
+                            <FormControl.Label>{t.tplFieldRotateMin}</FormControl.Label>
                             <TextInput
                               block
                               type="number"
@@ -1296,7 +1314,7 @@ export default function App() {
                           checked={tplForm.revoke_previous}
                           onChange={(e) => setTplForm({ ...tplForm, revoke_previous: e.target.checked })}
                         />
-                        <FormControl.Label>Revoke previous active tokens of this template before issuing a new one</FormControl.Label>
+                        <FormControl.Label>{t.tplRevokePrevious}</FormControl.Label>
                       </FormControl>
                     </Stack>
                   </div>
@@ -1308,17 +1326,17 @@ export default function App() {
                     <Stack direction="horizontal" align="center" justify="space-between" wrap="wrap" gap="condensed">
                       <Stack direction="horizontal" align="center" gap="condensed">
                         <RepoIcon />
-                        <Text weight="semibold">Repository access</Text>
+                        <Text weight="semibold">{t.tplSecRepos}</Text>
                       </Stack>
                       <Button size="small" leadingVisual={SyncIcon} onClick={loadRepos}>
-                        Refresh repos ({repos.length})
+                        {t.tplRefreshRepos} {repos.length}
                       </Button>
                     </Stack>
                   </div>
                   <div style={{ padding: "16px" }}>
                     <Stack gap="normal">
                       <FormControl>
-                        <FormControl.Label>Scope mode</FormControl.Label>
+                        <FormControl.Label>{t.tplFieldRepoMode}</FormControl.Label>
                         <Select
                           block
                           value={tplForm.repo_mode}
@@ -1326,9 +1344,9 @@ export default function App() {
                             setTplForm({ ...tplForm, repo_mode: e.target.value as TokenTemplate["repo_mode"] })
                           }
                         >
-                          <Select.Option value="all">All repositories</Select.Option>
-                          <Select.Option value="manual">Selected repositories</Select.Option>
-                          <Select.Option value="regex">Regex filter</Select.Option>
+                          <Select.Option value="all">{t.tplRepoModeAll}</Select.Option>
+                          <Select.Option value="manual">{t.tplRepoModeManual}</Select.Option>
+                          <Select.Option value="regex">{t.tplRepoModeRegex}</Select.Option>
                         </Select>
                       </FormControl>
 
@@ -1339,7 +1357,7 @@ export default function App() {
                               leadingVisual={SearchIcon}
                               value={repoSearch}
                               onChange={(e) => setRepoSearch(e.target.value)}
-                              placeholder="搜索仓库名..."
+                              placeholder={t.tplSearchRepos}
                               style={{ flex: 1, minWidth: "200px" }}
                             />
                             <Button
@@ -1351,7 +1369,7 @@ export default function App() {
                                 }))
                               }
                             >
-                              Select visible ({filteredRepos.length})
+                              {t.tplSelectVisible} {filteredRepos.length}
                             </Button>
                             <Button
                               size="small"
@@ -1366,10 +1384,10 @@ export default function App() {
                                 })
                               }
                             >
-                              Invert
+                              {t.tplInvert}
                             </Button>
                             <Button size="small" onClick={() => setTplForm((p) => ({ ...p, repositories: [] }))}>
-                              Clear ({tplForm.repositories.length})
+                              {t.tplClear} {tplForm.repositories.length}
                             </Button>
                           </Stack>
 
@@ -1412,10 +1430,10 @@ export default function App() {
                                       </Stack>
                                       <Stack direction="horizontal" gap="condensed">
                                         <Label size="small" variant={r.private ? "attention" : "secondary"}>
-                                          {r.private ? "Private" : "Public"}
+                                          {r.private ? t.tplPrivate : t.tplPublic}
                                         </Label>
-                                        {r.archived && <Label size="small">Archived</Label>}
-                                        {r.fork && <Label size="small">Fork</Label>}
+                                        {r.archived && <Label size="small">{t.tplArchived}</Label>}
+                                        {r.fork && <Label size="small">{t.tplFork}</Label>}
                                       </Stack>
                                     </Stack>
                                   </div>
@@ -1425,7 +1443,7 @@ export default function App() {
                           )}
 
                           <FormControl>
-                            <FormControl.Label>Extra repository names</FormControl.Label>
+                            <FormControl.Label>{t.tplExtraRepos}</FormControl.Label>
                             <TextInput
                               block
                               value={manualRepoText}
@@ -1440,7 +1458,7 @@ export default function App() {
                         <Stack gap="condensed">
                           <Stack direction="horizontal" gap="normal" wrap="wrap">
                             <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                              <FormControl.Label>Include regex</FormControl.Label>
+                              <FormControl.Label>{t.tplIncludeRegex}</FormControl.Label>
                               <TextInput
                                 block
                                 value={tplForm.repo_include_regex}
@@ -1449,7 +1467,7 @@ export default function App() {
                               />
                             </FormControl>
                             <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                              <FormControl.Label>Exclude regex</FormControl.Label>
+                              <FormControl.Label>{t.tplExcludeRegex}</FormControl.Label>
                               <TextInput
                                 block
                                 value={tplForm.repo_exclude_regex}
@@ -1458,7 +1476,7 @@ export default function App() {
                               />
                             </FormControl>
                             <FormControl style={{ width: "160px" }}>
-                              <FormControl.Label>Visibility</FormControl.Label>
+                              <FormControl.Label>{t.tplVisibility}</FormControl.Label>
                               <Select
                                 block
                                 value={tplForm.repo_visibility}
@@ -1466,9 +1484,9 @@ export default function App() {
                                   setTplForm({ ...tplForm, repo_visibility: e.target.value as TokenTemplate["repo_visibility"] })
                                 }
                               >
-                                <Select.Option value="all">All</Select.Option>
-                                <Select.Option value="private">Private only</Select.Option>
-                                <Select.Option value="public">Public only</Select.Option>
+                                <Select.Option value="all">{t.tplVisAll}</Select.Option>
+                                <Select.Option value="private">{t.tplVisPrivate}</Select.Option>
+                                <Select.Option value="public">{t.tplVisPublic}</Select.Option>
                               </Select>
                             </FormControl>
                           </Stack>
@@ -1478,22 +1496,22 @@ export default function App() {
                                 checked={tplForm.exclude_archived}
                                 onChange={(e) => setTplForm({ ...tplForm, exclude_archived: e.target.checked })}
                               />
-                              <FormControl.Label>Exclude archived</FormControl.Label>
+                              <FormControl.Label>{t.tplExcludeArchived}</FormControl.Label>
                             </FormControl>
                             <FormControl>
                               <Checkbox
                                 checked={tplForm.exclude_forks}
                                 onChange={(e) => setTplForm({ ...tplForm, exclude_forks: e.target.checked })}
                               />
-                              <FormControl.Label>Exclude forks</FormControl.Label>
+                              <FormControl.Label>{t.tplExcludeForks}</FormControl.Label>
                             </FormControl>
                             <Button size="small" onClick={previewRegexRepos} disabled={busy}>
-                              Preview matches
+                              {t.tplPreviewMatches}
                             </Button>
                           </Stack>
                           {regexPreview && (
                             <LabelGroup>
-                              <Label variant="accent">Matched: {regexPreview.length}</Label>
+                              <Label variant="accent">{t.tplMatchedCount(regexPreview.length)}</Label>
                               {regexPreview.map((name) => (
                                 <Label key={name}>{name}</Label>
                               ))}
@@ -1513,21 +1531,21 @@ export default function App() {
                         <Stack direction="horizontal" align="center" gap="condensed">
                           <ShieldCheckIcon />
                           <Text weight="semibold">
-                            Permissions {Object.values(tplForm.permissions).filter(Boolean).length}/{GITHUB_PERMISSIONS.length}
+                            {t.tplSecPerms} {Object.values(tplForm.permissions).filter(Boolean).length}/{GITHUB_PERMISSIONS.length}
                           </Text>
                           {grantedLoading && <Spinner size="small" />}
                           {!grantedLoading && appGrantedPerms && (
                             <Label size="small" variant="success">
-                              App granted {Object.keys(appGrantedPerms).length}
+                              {t.tplAppGranted(Object.keys(appGrantedPerms).length)}
                             </Label>
                           )}
                         </Stack>
                         <ButtonGroup>
-                          <Button size="small" variant="primary" onClick={() => applyPermPreset("max")}>Max granted</Button>
-                          <Button size="small" onClick={() => applyPermPreset("readonly")}>Read-only</Button>
-                          <Button size="small" onClick={() => applyPermPreset("readwrite")}>Repo Write</Button>
-                          <Button size="small" onClick={() => applyPermPreset("ci")}>CI / Actions</Button>
-                          <Button size="small" variant="danger" onClick={() => applyPermPreset("clear")}>Clear all</Button>
+                          <Button size="small" variant="primary" onClick={() => applyPermPreset("max")}>{t.tplPresetMax}</Button>
+                          <Button size="small" onClick={() => applyPermPreset("readonly")}>{t.tplPresetReadonly}</Button>
+                          <Button size="small" onClick={() => applyPermPreset("readwrite")}>{t.tplPresetWrite}</Button>
+                          <Button size="small" onClick={() => applyPermPreset("ci")}>{t.tplPresetCi}</Button>
+                          <Button size="small" variant="danger" onClick={() => applyPermPreset("clear")}>{t.tplPresetClear}</Button>
                         </ButtonGroup>
                       </Stack>
 
@@ -1545,19 +1563,19 @@ export default function App() {
                               setSelectedPermKeys(next);
                             }}
                           />
-                          <Text size="small">Batch {selectedPermKeys.size}</Text>
+                          <Text size="small">{t.tplBatchLabel(selectedPermKeys.size)}</Text>
                           <ButtonGroup>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("read")}>
-                              Read
+                              {t.tplLevelRead}
                             </Button>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("write")}>
-                              Write
+                              {t.tplLevelWrite}
                             </Button>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("admin")}>
-                              Max
+                              {t.tplLevelMax}
                             </Button>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("")}>
-                              Clear
+                              {t.tplLevelClear}
                             </Button>
                           </ButtonGroup>
                         </Stack>
@@ -1568,16 +1586,16 @@ export default function App() {
                             value={permGroup}
                             onChange={(e) => setPermGroup(e.target.value as typeof permGroup)}
                           >
-                            <Select.Option value="all">All (40)</Select.Option>
-                            <Select.Option value="repository">Repository (31)</Select.Option>
-                            <Select.Option value="organization">Organization (9)</Select.Option>
+                            <Select.Option value="all">{t.tplGroupAll} 40</Select.Option>
+                            <Select.Option value="repository">{t.tplGroupRepo} 31</Select.Option>
+                            <Select.Option value="organization">{t.tplGroupOrg} 9</Select.Option>
                           </Select>
                           <TextInput
                             size="small"
                             leadingVisual={SearchIcon}
                             value={permSearch}
                             onChange={(e) => setPermSearch(e.target.value)}
-                            placeholder="筛选权限..."
+                            placeholder={t.tplSearchPerms}
                           />
                         </Stack>
                       </Stack>
@@ -1610,19 +1628,19 @@ export default function App() {
                               <Stack gap="none">
                                 <Stack direction="horizontal" align="center" gap="condensed">
                                   <Text size="small" weight="semibold">
-                                    {p.label}
+                                    {locale === "zh" ? (PERM_LABELS_ZH[p.key] || p.label) : p.label}
                                   </Text>
                                   <Label size="small" variant="secondary">
                                     {p.group}
                                   </Label>
                                   {appGrantedPerms && (
                                     <Label size="small" variant={effMax ? "accent" : "secondary"}>
-                                      {effMax ? `max ${effMax}` : "unavailable"}
+                                      {effMax ? t.tplMaxBadge(effMax) : t.tplUnavailable}
                                     </Label>
                                   )}
                                   {val && (
                                     <Label size="small" variant={displayVal === "admin" ? "danger" : displayVal === "write" ? "attention" : "success"}>
-                                      {displayVal || "omitted"}
+                                      {displayVal || t.tplOmitted}
                                     </Label>
                                   )}
                                 </Stack>
@@ -1646,10 +1664,10 @@ export default function App() {
                                 });
                               }}
                             >
-                              <Select.Option value="">No access</Select.Option>
-                              {allowedLevels.includes("read") && <Select.Option value="read">Read</Select.Option>}
-                              {allowedLevels.includes("write") && <Select.Option value="write">Write</Select.Option>}
-                              {allowedLevels.includes("admin") && <Select.Option value="admin">Admin</Select.Option>}
+                              <Select.Option value="">{t.tplLevelNone}</Select.Option>
+                              {allowedLevels.includes("read") && <Select.Option value="read">{t.tplLevelRead}</Select.Option>}
+                              {allowedLevels.includes("write") && <Select.Option value="write">{t.tplLevelWrite}</Select.Option>}
+                              {allowedLevels.includes("admin") && <Select.Option value="admin">{t.tplLevelAdmin}</Select.Option>}
                             </Select>
                           </Stack>
                         </div>
@@ -1659,7 +1677,7 @@ export default function App() {
 
                   <div style={{ padding: "12px 16px", backgroundColor: "var(--bgColor-muted)" }}>
                     <FormControl>
-                      <FormControl.Label>Custom permissions JSON</FormControl.Label>
+                      <FormControl.Label>{t.tplCustomPermsJson}</FormControl.Label>
                       <TextInput
                         block
                         size="small"
@@ -1678,11 +1696,11 @@ export default function App() {
               <Stack gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">Active &amp; Recent Installation Tokens</PageHeader.Title>
+                    <PageHeader.Title as="h2">{t.tokensTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
                   <PageHeader.Actions>
                     <Button leadingVisual={SyncIcon} onClick={refreshState}>
-                      Refresh
+                      {t.tokensRefresh}
                     </Button>
                   </PageHeader.Actions>
                 </PageHeader>
@@ -1700,7 +1718,7 @@ export default function App() {
                           }}
                         />
                         <Text size="small" weight="semibold">
-                          有效 {activeTokens.length} 枚 / 共 {state.issued_tokens.length} 条记录
+                          {t.tokensSummary(activeTokens.length, state.issued_tokens.length)}
                         </Text>
                       </Stack>
                       <Stack direction="horizontal" gap="condensed">
@@ -1715,7 +1733,7 @@ export default function App() {
                             void copyText(JSON.stringify(list, null, 2), "tokens-json");
                           }}
                         >
-                          Copy JSON
+                          {t.tokensCopyJson}
                         </Button>
                         <Button
                           size="small"
@@ -1724,7 +1742,7 @@ export default function App() {
                           disabled={!selectedTokenIds.size || busy}
                           onClick={batchRevokeTokens}
                         >
-                          Batch revoke{selectedTokenIds.size ? ` ${selectedTokenIds.size}` : ""}
+                          {t.tokensBatchRevoke}{selectedTokenIds.size ? ` ${selectedTokenIds.size}` : ""}
                         </Button>
                       </Stack>
                     </Stack>
@@ -1733,7 +1751,7 @@ export default function App() {
                   {state.issued_tokens.length === 0 ? (
                     <Stack align="center" gap="condensed" style={{ padding: "40px 16px" }}>
                       <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                        暂无已签发的 ghs_ Token。
+                        {t.tokensEmpty}
                       </Text>
                     </Stack>
                   ) : (
@@ -1755,11 +1773,11 @@ export default function App() {
                               />
                               <Text weight="semibold">{tok.batch_name}</Text>
                               <Label variant={tok.revoked ? "danger" : "success"}>
-                                {tok.revoked ? "Revoked" : "Active"}
+                                {tok.revoked ? t.tokensRevoked : t.tokensActive}
                               </Label>
                               <Label variant="secondary">{tok.template_name}</Label>
                               <Label variant="secondary">{tok.trigger}</Label>
-                              {tok.clamped_count ? <Label variant="attention">clamped {tok.clamped_count}</Label> : null}
+                              {tok.clamped_count ? <Label variant="attention">{t.tokensClamped(tok.clamped_count)}</Label> : null}
                             </Stack>
                             <Stack direction="horizontal" gap="condensed" wrap="wrap">
                               <ButtonGroup>
@@ -1768,7 +1786,7 @@ export default function App() {
                                   leadingVisual={copiedId === `${tok.id}-raw` ? CheckIcon : CopyIcon}
                                   onClick={() => copyText(tok.token, `${tok.id}-raw`)}
                                 >
-                                  Copy token
+                                  {t.tokensCopyRaw}
                                 </Button>
                                 <Button
                                   size="small"
@@ -1790,15 +1808,15 @@ export default function App() {
                                   disabled={busy}
                                   onClick={() => revokeSingleToken(tok)}
                                 >
-                                  Revoke
+                                  {t.tokensRevoke}
                                 </Button>
                               )}
                             </Stack>
                           </Stack>
 
                           <Text size="small" style={{ fontFamily: "var(--fontStack-monospace)", color: "var(--fgColor-muted)" }}>
-                            {tok.token.slice(0, 18)}••••••••••••••••••••{tok.token.slice(-6)} · 签发: {tok.issued_at} · GitHub 到期: {tok.expires_at}
-                            {tok.auto_revoke_at ? ` · 自动吊销: ${tok.auto_revoke_at}` : ""}
+                            {tok.token.slice(0, 18)}••••••••••••••••••••{tok.token.slice(-6)} · {t.tokensIssuedAt}: {tok.issued_at} · {t.tokensExpiresAt}: {tok.expires_at}
+                            {tok.auto_revoke_at ? ` · ${t.tokensAutoRevokeAt}: ${tok.auto_revoke_at}` : ""}
                           </Text>
 
                           <LabelGroup>
@@ -1810,7 +1828,7 @@ export default function App() {
                               ))
                             ) : (
                               <Label size="small" variant="secondary">
-                                All authorized repos
+                                {t.tplAllRepos}
                               </Label>
                             )}
                             {Object.entries(tok.permissions || {}).slice(0, 6).map(([k, v]) => (
@@ -1832,7 +1850,7 @@ export default function App() {
               <Stack gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">Automations</PageHeader.Title>
+                    <PageHeader.Title as="h2">{t.autoTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
                   <PageHeader.Actions>
                     <Button
@@ -1841,20 +1859,20 @@ export default function App() {
                       disabled={busy || !state.automations.some((j) => j.enabled)}
                       onClick={runAllJobs}
                     >
-                      Run all enabled
+                      {t.autoRunAll}
                     </Button>
                   </PageHeader.Actions>
                 </PageHeader>
 
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">Create automation job</Text>
+                    <Text weight="semibold">{t.autoCreateCard}</Text>
                   </div>
                   <div style={{ padding: "16px" }}>
                     <Stack gap="normal">
                       <Stack direction="horizontal" gap="normal" wrap="wrap">
                         <FormControl required style={{ flex: 1, minWidth: "180px" }}>
-                          <FormControl.Label>Job name</FormControl.Label>
+                          <FormControl.Label>{t.autoFieldName}</FormControl.Label>
                           <TextInput
                             block
                             value={jobForm.name}
@@ -1863,13 +1881,13 @@ export default function App() {
                           />
                         </FormControl>
                         <FormControl required style={{ flex: 1, minWidth: "180px" }}>
-                          <FormControl.Label>Template</FormControl.Label>
+                          <FormControl.Label>{t.autoFieldTemplate}</FormControl.Label>
                           <Select
                             block
                             value={jobForm.template_id}
                             onChange={(e) => setJobForm({ ...jobForm, template_id: e.target.value })}
                           >
-                            <Select.Option value="">-- 选择模板 --</Select.Option>
+                            <Select.Option value="">{t.autoSelectTemplate}</Select.Option>
                             {state.templates.map((t) => (
                               <Select.Option key={t.id} value={t.id}>
                                 {t.name}
@@ -1878,7 +1896,7 @@ export default function App() {
                           </Select>
                         </FormControl>
                         <FormControl style={{ width: "150px" }}>
-                          <FormControl.Label>Trigger</FormControl.Label>
+                          <FormControl.Label>{t.autoFieldTrigger}</FormControl.Label>
                           <Select
                             block
                             value={jobForm.trigger_type}
@@ -1886,15 +1904,15 @@ export default function App() {
                               setJobForm({ ...jobForm, trigger_type: e.target.value as AutomationJob["trigger_type"] })
                             }
                           >
-                            <Select.Option value="interval">Interval</Select.Option>
-                            <Select.Option value="daily">Daily UTC</Select.Option>
-                            <Select.Option value="weekly">Weekly UTC</Select.Option>
+                            <Select.Option value="interval">{t.autoTrigInterval}</Select.Option>
+                            <Select.Option value="daily">{t.autoTrigDaily}</Select.Option>
+                            <Select.Option value="weekly">{t.autoTrigWeekly}</Select.Option>
                           </Select>
                         </FormControl>
                         {jobForm.trigger_type === "interval" ? (
                           <>
                             <FormControl style={{ width: "100px" }}>
-                              <FormControl.Label>Every</FormControl.Label>
+                              <FormControl.Label>{t.autoFieldEvery}</FormControl.Label>
                               <TextInput
                                 block
                                 type="number"
@@ -1904,7 +1922,7 @@ export default function App() {
                               />
                             </FormControl>
                             <FormControl style={{ width: "120px" }}>
-                              <FormControl.Label>Unit</FormControl.Label>
+                              <FormControl.Label>{t.autoFieldUnit}</FormControl.Label>
                               <Select
                                 block
                                 value={jobForm.interval_unit}
@@ -1912,15 +1930,15 @@ export default function App() {
                                   setJobForm({ ...jobForm, interval_unit: e.target.value as AutomationJob["interval_unit"] })
                                 }
                               >
-                                <Select.Option value="minutes">Minutes</Select.Option>
-                                <Select.Option value="hours">Hours</Select.Option>
-                                <Select.Option value="days">Days</Select.Option>
+                                <Select.Option value="minutes">{t.autoUnitMin}</Select.Option>
+                                <Select.Option value="hours">{t.autoUnitHour}</Select.Option>
+                                <Select.Option value="days">{t.autoUnitDay}</Select.Option>
                               </Select>
                             </FormControl>
                           </>
                         ) : (
                           <FormControl style={{ width: "130px" }}>
-                            <FormControl.Label>Time HH:MM</FormControl.Label>
+                            <FormControl.Label>{t.autoFieldTime}</FormControl.Label>
                             <TextInput
                               block
                               value={jobForm.time_of_day}
@@ -1931,7 +1949,7 @@ export default function App() {
                       </Stack>
                       <Stack direction="horizontal" justify="end">
                         <Button variant="primary" leadingVisual={PlusIcon} disabled={busy || !jobForm.name || !jobForm.template_id} onClick={createJob}>
-                          Add automation
+                          {t.autoAdd}
                         </Button>
                       </Stack>
                     </Stack>
@@ -1940,11 +1958,11 @@ export default function App() {
 
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">Configured jobs ({state.automations.length})</Text>
+                    <Text weight="semibold">{t.autoListTitle(state.automations.length)}</Text>
                   </div>
                   {state.automations.length === 0 ? (
                     <div style={{ padding: "24px", textAlign: "center" }}>
-                      <Text size="small" style={{ color: "var(--fgColor-muted)" }}>暂无定时任务</Text>
+                      <Text size="small" style={{ color: "var(--fgColor-muted)" }}>{t.autoEmpty}</Text>
                     </div>
                   ) : (
                     state.automations.map((job) => {
@@ -1956,23 +1974,23 @@ export default function App() {
                               <Stack direction="horizontal" align="center" gap="condensed">
                                 <Text weight="semibold">{job.name}</Text>
                                 <Label variant={job.enabled ? "success" : "secondary"}>
-                                  {job.enabled ? "Enabled" : "Paused"}
+                                  {job.enabled ? t.autoEnabled : t.autoPaused}
                                 </Label>
                                 <Label variant="accent">{tpl?.name || job.template_id}</Label>
                               </Stack>
                               <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                                下次执行: {job.next_run_at || "-"} · 上次执行: {job.last_run_at || "从未"}
+                                {t.autoNextRun}: {job.next_run_at || "-"} · {t.autoLastRun}: {job.last_run_at || t.autoNever}
                               </Text>
                             </Stack>
                             <Stack direction="horizontal" gap="condensed">
                               <Button size="small" leadingVisual={PlayIcon} disabled={busy} onClick={() => runJobNow(job)}>
-                                Run now
+                                {t.autoRunNow}
                               </Button>
                               <Button size="small" onClick={() => toggleJob(job)}>
-                                {job.enabled ? "Pause" : "Enable"}
+                                {job.enabled ? t.autoPause : t.autoEnable}
                               </Button>
                               <Button size="small" variant="danger" onClick={() => deleteJob(job.id)}>
-                                Delete
+                                {t.autoDelete}
                               </Button>
                             </Stack>
                           </Stack>
@@ -1989,20 +2007,20 @@ export default function App() {
               <Stack gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">GitHub Apps &amp; Encrypted Private Keys</PageHeader.Title>
+                    <PageHeader.Title as="h2">{t.appsTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
 
                 </PageHeader>
 
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">{appForm.id ? "Edit GitHub App" : "Register GitHub App"}</Text>
+                    <Text weight="semibold">{appForm.id ? t.appsEditCard : t.appsNewCard}</Text>
                   </div>
                   <div style={{ padding: "16px" }}>
                     <Stack gap="normal">
                       <Stack direction="horizontal" gap="normal" wrap="wrap">
                         <FormControl required style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>Display name</FormControl.Label>
+                          <FormControl.Label>{t.appsFieldName}</FormControl.Label>
                           <TextInput
                             block
                             value={appForm.name}
@@ -2011,7 +2029,7 @@ export default function App() {
                           />
                         </FormControl>
                         <FormControl required style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>Client ID or App ID</FormControl.Label>
+                          <FormControl.Label>{t.appsFieldClientId}</FormControl.Label>
                           <TextInput
                             block
                             value={appForm.client_id}
@@ -2023,7 +2041,7 @@ export default function App() {
 
                       <Stack direction="horizontal" gap="normal" wrap="wrap" align="end">
                         <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>Installation ID</FormControl.Label>
+                          <FormControl.Label>{t.appsFieldInstallId}</FormControl.Label>
                           <TextInput
                             block
                             value={appForm.installation_id}
@@ -2032,7 +2050,7 @@ export default function App() {
                           />
                         </FormControl>
                         <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>GitHub API Hostname</FormControl.Label>
+                          <FormControl.Label>{t.appsFieldHostname}</FormControl.Label>
                           <TextInput
                             block
                             value={appForm.hostname}
@@ -2041,7 +2059,7 @@ export default function App() {
                           />
                         </FormControl>
                         <Button onClick={detectInstallations} disabled={busy || !appForm.client_id}>
-                          Detect installations
+                          {t.appsDetectInstall}
                         </Button>
                       </Stack>
 
@@ -2060,7 +2078,7 @@ export default function App() {
                       )}
 
                       <FormControl>
-                        <FormControl.Label>Private Key (.pem)</FormControl.Label>
+                        <FormControl.Label>{t.appsFieldPem}</FormControl.Label>
                         <Stack gap="condensed">
                           <input
                             type="file"
@@ -2084,9 +2102,9 @@ export default function App() {
                       </FormControl>
 
                       <Stack direction="horizontal" justify="end" gap="condensed">
-                        {appForm.id && <Button onClick={() => setAppForm(EMPTY_APP)}>Cancel edit</Button>}
+                        {appForm.id && <Button onClick={() => setAppForm(EMPTY_APP)}>{t.appsCancelEdit}</Button>}
                         <Button variant="primary" disabled={busy || !appForm.name || !appForm.client_id} onClick={saveApp}>
-                          Save App
+                          {t.appsSave}
                         </Button>
                       </Stack>
                     </Stack>
@@ -2095,7 +2113,7 @@ export default function App() {
 
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">Saved GitHub Apps ({state.apps.length})</Text>
+                    <Text weight="semibold">{t.appsListTitle(state.apps.length)}</Text>
                   </div>
                   {state.apps.map((a) => (
                     <div key={a.id} style={rowStyle}>
@@ -2104,11 +2122,11 @@ export default function App() {
                           <Stack direction="horizontal" align="center" gap="condensed">
                             <Text weight="semibold">{a.name}</Text>
                             <Label variant={a.has_pem ? "success" : "danger"}>
-                              {a.has_pem ? "PEM Encrypted" : "Missing PEM"}
+                              {a.has_pem ? t.appsPemOk : t.appsPemMissing}
                             </Label>
                           </Stack>
                           <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                            Client/App ID: {a.client_id} · Installation ID: {a.installation_id || "未设置"} · Host: {a.hostname}
+                            Client/App ID: {a.client_id} · Installation ID: {a.installation_id || t.appsUnset} · Host: {a.hostname}
                           </Text>
                         </Stack>
                         <Stack direction="horizontal" gap="condensed">
@@ -2125,10 +2143,10 @@ export default function App() {
                               })
                             }
                           >
-                            Edit
+                            {t.appsEdit}
                           </Button>
                           <Button size="small" variant="danger" onClick={() => deleteApp(a.id)}>
-                            Delete
+                            {t.appsDelete}
                           </Button>
                         </Stack>
                       </Stack>
@@ -2143,19 +2161,19 @@ export default function App() {
               <Stack gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">Global Settings &amp; Audit Logs</PageHeader.Title>
+                    <PageHeader.Title as="h2">{t.settingsTitle}</PageHeader.Title>
                   </PageHeader.TitleArea>
                 </PageHeader>
 
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">API &amp; Webhook Notifications</Text>
+                    <Text weight="semibold">{t.settingsApiCard}</Text>
                   </div>
                   <div style={{ padding: "16px" }}>
                     <Stack gap="normal">
                       <Stack direction="horizontal" gap="normal" wrap="wrap">
                         <FormControl style={{ flex: 1, minWidth: "200px" }}>
-                          <FormControl.Label>X-GitHub-Api-Version</FormControl.Label>
+                          <FormControl.Label>{t.settingsApiVersion}</FormControl.Label>
                           <TextInput
                             block
                             value={settingsForm.api_version}
@@ -2163,7 +2181,7 @@ export default function App() {
                           />
                         </FormControl>
                         <FormControl style={{ width: "200px" }}>
-                          <FormControl.Label>JWT duration min</FormControl.Label>
+                          <FormControl.Label>{t.settingsJwtMin}</FormControl.Label>
                           <TextInput
                             block
                             type="number"
@@ -2185,13 +2203,13 @@ export default function App() {
                           checked={settingsForm.webhook_enabled}
                           onChange={(e) => setSettingsForm({ ...settingsForm, webhook_enabled: e.target.checked })}
                         />
-                        <FormControl.Label>Enable Webhook alerts on token issue / auto-revoke</FormControl.Label>
+                        <FormControl.Label>{t.settingsWebhookEnable}</FormControl.Label>
                       </FormControl>
 
                       {settingsForm.webhook_enabled && (
                         <>
                           <FormControl>
-                            <FormControl.Label>Webhook URL</FormControl.Label>
+                            <FormControl.Label>{t.settingsWebhookUrl}</FormControl.Label>
                             <TextInput
                               block
                               value={settingsForm.webhook_url}
@@ -2200,7 +2218,7 @@ export default function App() {
                             />
                           </FormControl>
                           <FormControl>
-                            <FormControl.Label>Webhook headers JSON</FormControl.Label>
+                            <FormControl.Label>{t.settingsWebhookHeaders}</FormControl.Label>
                             <Textarea
                               block
                               rows={3}
@@ -2213,7 +2231,7 @@ export default function App() {
 
                       <Stack direction="horizontal" justify="end">
                         <Button variant="primary" disabled={busy} onClick={saveSettings}>
-                          Save settings
+                          {t.settingsSave}
                         </Button>
                       </Stack>
                     </Stack>
@@ -2222,7 +2240,7 @@ export default function App() {
 
                 <div style={cardStyle}>
                   <div style={cardHeaderStyle}>
-                    <Text weight="semibold">Audit Logs ({state.logs.length})</Text>
+                    <Text weight="semibold">{t.settingsAuditCard(state.logs.length)}</Text>
                   </div>
                   <div style={{ maxHeight: "360px", overflowY: "auto" }}>
                     {state.logs.map((log, i) => (

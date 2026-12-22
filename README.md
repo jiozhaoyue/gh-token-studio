@@ -1,59 +1,57 @@
 # GitHub App Token Studio
 
+**简体中文** | [English](README.en.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![GitHub Primer](https://img.shields.io/badge/UI-GitHub%20Primer-24292F?logo=github&logoColor=white)](https://primer.style/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5%2B-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
-A serverless, self-hosted **GitHub App Installation Access Token (`ghs_`) template studio & lifecycle manager** built with **GitHub Primer (`@primer/react`)** and **Cloudflare Workers**.
+基于 **GitHub Primer (`@primer/react`)** 与 **Cloudflare Workers** 的无服务器自托管 **GitHub App Installation Access Token (`ghs_`) 模板管理与生命周期控制台**。
 
-GitHub Fine-grained PATs have hard limits (50 tokens per account, no creation API, no repo pre-fill in URL). **GitHub App Token Studio** turns a private GitHub App into a reusable permission & repository preset engine: save unlimited templates, issue scoped `ghs_` tokens in one click (or batch), and automate expiration, revocation, rotation, and webhook alerts.
+GitHub Fine-grained PAT 存在单账号 50 个上限、无创建 API、URL 无法预填仓库等限制。本项目将私有 GitHub App 封装为可复用的权限与仓库预设引擎：无限模板、一键/批量签发、真实权限自动降级、复制与 JSON 导入导出、定时续签/吊销与 Webhook 通知。
 
----
+## 核心能力
 
-## Features
+- **中英双语界面 (`i18n`)**：顶部 `中 / EN` 一键切换，自动识别浏览器语言并持久化至 `localStorage`。
+- **原生 GitHub Primer 界面**：直接基于 `@primer/react`、`@primer/primitives` 与 `@primer/octicons-react`，支持浅色 / 深色 / 跟随系统。
+- **全面批量化操作**：
+  - **模板管理**：单项 `复制`、多选 `批量复制`、`批量签发`、`批量删除`、编辑器 `另存为副本`、`导入 JSON` 与 `导出 JSON`。
+  - **仓库范围**：全量仓库、手动多选（搜索 / 全选当前 / 反选 / 清空），或动态正则匹配（包含 / 排除正则、可见性、排除归档 / Fork、实时预览）。
+  - **权限矩阵（40 项官方权限）**：按仓库 31 项 / 组织 9 项分组，支持中英检索、自定义 JSON、多选批量设权，以及 **`实授最高`** 一键预设。
+  - **有效令牌**：多选 `批量吊销`、`复制 JSON`，单条支持一键复制裸 `ghs_` 令牌、`x-access-token:<token>`、`export GH_TOKEN="..."`。
+- **真实权限自动探测与降级**：
+  - 打开或切换模板绑定 App 时自动请求 `GET /api/apps/:id/permissions`，实时拉取该 Installation 实际获授权限。
+  - 签发时自动按 `min(请求级别, 真实授予上限)` 降级（未授予项自动剔除），避免 `admin` 越界触发 GitHub HTTP 422。
+  - 全局 `app.onError` 统一返回结构化 JSON 错误与真实 HTTP 状态码，不返回纯文本 `Internal Server Error`。
+- **可配置生命周期与 Cron 自动化**：
+  - 过期模式：`natural`（自然 1 小时）、`auto_revoke`（自定义秒 / 分钟 / 小时到点自动吊销）、`auto_rotate`（超 1 小时窗口按 1–55 分钟间隔自动续签轮换）。
+  - 批次命名模板 `{template}-{date}-{seq}` 与正则校验。
+  - `interval` / `daily UTC` / `weekly UTC` 定时任务，支持 **`执行全部启用`** 与可选 Webhook 通知。
+- **安全架构**：
+  - GitHub OAuth 登录与 `ALLOWED_GITHUB_USERS` 白名单，HMAC-SHA256 签名 `HttpOnly` Cookie 保护全部 `/api/*`。
+  - `.pem` 私钥在 Worker 侧经 Web Crypto **AES-GCM-256** 加密存入 Cloudflare KV，前端不回显明文。
+  - Worker 原生 Web Crypto **RS256** 签发 JWT（内置 PKCS#1 → PKCS#8 ASN.1 自动包装）。
+- **可选本地 CLI 版 (`local-cli/`)**：封装 `Link-/gh-token` 扩展，仅监听 `127.0.0.1:8765`。
 
-- **Native GitHub Developer Settings UI**: Built strictly with GitHub's official `@primer/react` + `@primer/primitives` + `@primer/octicons-react` (light / dark / auto themes, zero hand-rolled CSS).
-- **Multi-Select Everywhere**:
-  - **Templates**: Select all / multi-select for batch token generation, batch deletion, and JSON export.
-  - **Repositories**: Manual multi-select with search, select-visible, invert, and clear; or dynamic regex include/exclude matching with visibility, archived, and fork filters plus live preview.
-  - **Permissions (40 Official Scopes)**: 31 Repository + 9 Organization permissions grouped like GitHub, with search, quick presets, custom JSON extension, and **multi-select batch level assignment** (`Read` / `Write` / `Admin` / `No access`).
-  - **Active Tokens**: Multi-select batch revocation + one-click copy in multiple formats (raw `ghs_` token, `x-access-token:<token>`, `export GH_TOKEN="..."`).
-- **Zero-Hardcoded Lifecycle & Cron Automation**:
-  - Per-template configurable expiration modes:
-    - `natural` — standard GitHub 1-hour expiry.
-    - `auto_revoke` — custom TTL in **seconds / minutes / hours** with automatic upstream revocation.
-    - `auto_rotate` — extended window with configurable rotation interval (1–55 min).
-  - Batch naming patterns (`{template}-{date}-{seq}`) with optional regex validation.
-  - Scheduled jobs (`interval` / `daily` / `weekly`) executed by Cloudflare Workers Cron Triggers (`*/1 * * * *`) with optional Webhook notifications.
-- **Serverless Security Model**:
-  - **GitHub OAuth Authentication** with strict `ALLOWED_GITHUB_USERS` allowlist and HMAC-SHA256 signed `HttpOnly` session cookies (all `/api/*` endpoints return `401` when unauthenticated).
-  - **Encrypted Private Keys**: GitHub App `.pem` private keys are encrypted at rest in Cloudflare KV using **Web Crypto AES-GCM-256** and never returned to the browser.
-  - **Native Web Crypto RS256**: Signs GitHub App JWTs directly inside Workers (including automatic PKCS#1 → PKCS#8 ASN.1 wrapping for GitHub-downloaded `.pem` files).
-- **Local CLI-Wrapper Edition Included (`local-cli/`)**: Optional localhost-only Python wrapper around `gh extension install Link-/gh-token` for air-gapped / LAN-only desktop usage.
+## 架构
 
----
-
-## Architecture
-
-| Layer | Technology | Purpose |
+| 层级 | 技术栈 | 职责 |
 |---|---|---|
-| Frontend | React 19 + TypeScript + Vite 8 + `@primer/react` | GitHub Developer Settings UI served via Workers Static Assets (`[assets]`) |
-| Backend | Hono + Cloudflare Workers (`src/worker/index.ts`) | GitHub OAuth, REST API, Web Crypto RS256/AES-GCM-256, GitHub API client |
-| Storage | Cloudflare KV (`GH_TOKEN_KV`) | Encrypted App configs, templates, automation jobs, recent token metadata, audit logs |
-| Scheduler | Cloudflare Cron Triggers (`*/1 * * * *`) | Auto-revoke, auto-rotate, and scheduled token issuance |
+| 前端 | React 19 + TypeScript + Vite 8 + `@primer/react` | 静态资源托管（Workers Static Assets）与中英 i18n 控制台 |
+| 后端 | Hono + Cloudflare Workers (`src/worker/index.ts`) | OAuth、REST API、权限探测与自动降级、Web Crypto 加解密与签发 |
+| 存储 | Cloudflare KV (`GH_TOKEN_KV`) | 加密 App 配置、模板、定时任务、令牌记录与审计日志 |
+| 调度 | Cloudflare Cron Triggers (`*/1 * * * *`) | 到点自动吊销、轮换续签与定时任务触发 |
 
----
+## 部署至 Cloudflare Workers
 
-## Quick Start: Deploy to Cloudflare Workers
+### 前置依赖
 
-### Prerequisites
+- Node.js 20+ 与 `pnpm`
+- [Cloudflare](https://dash.cloudflare.com/) 账号
+- 私有 [GitHub App](https://github.com/settings/apps/new)（已下载 `.pem` 私钥并安装至目标仓库）
 
-- Node.js 20+ and `pnpm`
-- A [Cloudflare](https://dash.cloudflare.com/) account (Free tier is sufficient)
-- A private [GitHub App](https://github.com/settings/apps/new) (with `.pem` private key downloaded and installed on your target repositories)
-
-### 1. Clone & Install
+### 1. 安装依赖
 
 ```bash
 git clone https://github.com/jiozhaoyue/gh-token-studio.git
@@ -61,42 +59,35 @@ cd gh-token-studio
 pnpm install
 ```
 
-### 2. Authenticate Wrangler & Create KV Namespace
+### 2. 登录 Wrangler 并创建 KV
 
 ```bash
 npx wrangler login
 npx wrangler kv namespace create GH_TOKEN_KV
 ```
 
-Copy the returned `id` into `wrangler.toml`:
+将返回的 `id` 填入 `wrangler.toml`，并设置允许登录的 GitHub 用户名白名单：
 
 ```toml
 [[kv_namespaces]]
 binding = "GH_TOKEN_KV"
 id = "<YOUR_KV_NAMESPACE_ID>"
-```
 
-Also set your GitHub username allowlist in `wrangler.toml`:
-
-```toml
 [vars]
 ALLOWED_GITHUB_USERS = "your-github-username"
 GITHUB_API_VERSION = "2026-03-10"
 ```
 
-### 3. Create a GitHub OAuth App
+### 3. 创建 GitHub OAuth App
 
-Go to **GitHub → Settings → Developer settings → OAuth Apps → New OAuth App**:
+进入 **GitHub → Settings → Developer settings → OAuth Apps → New OAuth App**：
 
-- **Application name**: `GitHub App Token Studio`
 - **Homepage URL**: `https://gh-token-studio.<your-subdomain>.workers.dev`
 - **Authorization callback URL**: `https://gh-token-studio.<your-subdomain>.workers.dev/auth/callback`
 
-Generate a Client Secret and save both the Client ID and Client Secret.
+### 4. 写入 Secrets
 
-### 4. Configure Worker Secrets
-
-Generate two strong random secrets (32+ bytes, e.g. `openssl rand -hex 32`) and upload all four secrets to Cloudflare:
+使用 `openssl rand -hex 32` 生成 `SESSION_SECRET` 与 `ENCRYPTION_KEY`，随后上传全部 4 项 Secret：
 
 ```bash
 npx wrangler secret put GITHUB_OAUTH_CLIENT_ID
@@ -105,19 +96,15 @@ npx wrangler secret put SESSION_SECRET
 npx wrangler secret put ENCRYPTION_KEY
 ```
 
-### 5. Build & Deploy
+### 5. 构建与部署
 
 ```bash
 pnpm run deploy
 ```
 
-Visit your deployed `https://gh-token-studio.<your-subdomain>.workers.dev` URL, sign in with GitHub, register your GitHub App + `.pem` key under **GitHub Apps**, and create your first token template.
+访问部署后的地址，使用 GitHub 登录，在 **GitHub Apps** 添加 App 与 `.pem` 私钥并自动检测 Installation ID，再在 **令牌模板** 中创建模板并签发。
 
----
-
-## Local Development
-
-Copy `.dev.vars.example` to `.dev.vars` and fill in your local dev values (or set `DEV_BYPASS_AUTH=true` for offline UI testing):
+## 本地开发
 
 ```bash
 cp .dev.vars.example .dev.vars
@@ -125,59 +112,56 @@ pnpm run build
 pnpm run dev
 ```
 
-For hot-reloading the Primer React frontend against a running `wrangler dev` worker:
+前端热重载：
 
 ```bash
 pnpm run dev:client
 ```
 
----
-
-## Optional: Local CLI-Wrapper Edition (`local-cli/`)
-
-If you prefer a localhost-only service wrapping `Link-/gh-token` directly on Linux without Cloudflare:
+## 本地 CLI 版
 
 ```bash
 gh extension install Link-/gh-token
 python3 local-cli/gh-token-studio serve --host 127.0.0.1 --port 8765
 ```
 
-A reference systemd user unit is provided at `local-cli/gh-token-studio.service`.
+systemd 用户级单元参考：`local-cli/gh-token-studio.service`。
 
----
+## API 概览
 
-## API Overview
+除 `/api/me` 外，所有 `/api/*` 接口均需有效 GitHub OAuth 会话 Cookie；异常统一返回 JSON `{ "error": "..." }` 与真实 HTTP 状态码。
 
-All `/api/*` endpoints (except `/api/me`) require a valid GitHub OAuth session cookie.
-
-| Method | Endpoint | Description |
+| 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/auth/login` | Redirect to GitHub OAuth authorize |
-| `GET` | `/auth/callback` | Exchange OAuth code, verify allowlist, issue signed cookie |
-| `POST` | `/auth/logout` | Clear session cookie |
-| `GET` | `/api/me` | Current authenticated user (`401` if unauthenticated) |
-| `GET` | `/api/state` | Full dashboard state (apps without PEM, templates, automations, tokens, logs, settings) |
-| `GET` | `/api/repos` | Fetch accessible repositories via OAuth token |
-| `POST` | `/api/repos/preview` | Preview regex/visibility/archive/fork repository filter |
-| `POST/PUT/DELETE` | `/api/apps[/:id]` | Manage GitHub App configs & encrypted `.pem` keys |
-| `POST` | `/api/installations/detect` | Auto-detect Installation IDs using App JWT |
-| `POST/PUT/DELETE` | `/api/templates[/:id]` | Manage token templates |
-| `POST` | `/api/templates/:id/generate` | Issue a scoped `ghs_` token from a template |
-| `POST` | `/api/templates/batch-generate` | Batch-issue tokens for multiple selected templates |
-| `POST` | `/api/templates/batch-delete` | Batch-delete selected templates |
-| `POST` | `/api/tokens/revoke` | Revoke a single token upstream |
-| `POST` | `/api/tokens/batch-revoke` | Batch-revoke selected active tokens |
-| `POST/PUT/DELETE` | `/api/automations[/:id]` | Manage scheduled Cron jobs (`POST /:id/run` for immediate execution) |
-| `PUT` | `/api/settings` | Update GitHub API version, JWT duration, and Webhook settings |
+| `GET` | `/auth/login` | 跳转 GitHub OAuth 授权 |
+| `GET` | `/auth/callback` | 换取令牌、校验白名单并签发 Cookie |
+| `POST` | `/auth/logout` | 退出登录 |
+| `GET` | `/api/me` | 获取当前登录用户 |
+| `GET` | `/api/state` | 获取控制台全量状态（脱敏私钥） |
+| `GET` | `/api/repos` | 拉取当前账号可访问仓库 |
+| `POST` | `/api/repos/preview` | 预览正则与属性过滤结果 |
+| `POST/PUT/DELETE` | `/api/apps[/:id]` | 管理 GitHub App 与加密私钥 |
+| `GET` | `/api/apps/:id/permissions` | 实时探测 Installation 实际获授权限 |
+| `POST` | `/api/installations/detect` | 使用 App JWT 自动检测 Installation ID |
+| `POST/PUT/DELETE` | `/api/templates[/:id]` | 管理令牌模板 |
+| `POST` | `/api/templates/:id/duplicate` | 复制单个模板 |
+| `POST` | `/api/templates/batch-duplicate` | 批量复制选中模板 |
+| `POST` | `/api/templates/import` | 从 JSON 批量导入模板 |
+| `POST` | `/api/templates/:id/generate` | 按模板签发（自动降级越界权限） |
+| `POST` | `/api/templates/batch-generate` | 批量签发选中模板 |
+| `POST` | `/api/templates/batch-delete` | 批量删除选中模板 |
+| `POST` | `/api/tokens/revoke` | 吊销单枚令牌 |
+| `POST` | `/api/tokens/batch-revoke` | 批量吊销选中令牌 |
+| `POST/PUT/DELETE` | `/api/automations[/:id]` | 管理定时任务（`POST /:id/run` 立即执行） |
+| `POST` | `/api/automations/run-all` | 一键执行全部启用任务 |
+| `PUT` | `/api/settings` | 更新 API 版本、JWT 时长与 Webhook 设置 |
 
----
+## 安全说明
 
-## Security Notes
+- 严禁提交 `.pem` 或 `.dev.vars` 文件（已加入 `.gitignore`）。
+- 公网部署务必在 `ALLOWED_GITHUB_USERS` 限定可信账号。
+- 新版无状态 `ghs_` 令牌长度可达 520+ 字符，请按不透明字符串处理。
 
-- **Never commit `.pem` files or `.dev.vars`** (already ignored in `.gitignore`).
-- Always restrict `ALLOWED_GITHUB_USERS` to trusted GitHub logins before exposing a public Workers URL.
-- GitHub App installation tokens (`ghs_`) using the newer stateless embedded-JWT format can be ~520+ characters long; treat them as opaque strings.
-
-## License
+## 许可协议
 
 [MIT](LICENSE) © 2026 jiozhaoyue
