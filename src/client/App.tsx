@@ -42,15 +42,21 @@ import {
   SignOutIcon,
   SunIcon,
   SyncIcon,
+  DuplicateIcon,
   TrashIcon,
+  UploadIcon,
   WorkflowIcon,
 } from "@primer/octicons-react";
 import {
   GITHUB_PERMISSIONS,
+  PERM_MAX_MAP,
+  PERM_RANK,
+  clampLevel,
   type AppConfig,
   type AuditLog,
   type AutomationJob,
   type GlobalSettings,
+  type GrantedLevel,
   type IssuedTokenRecord,
   type PermissionLevel,
   type RepoItem,
@@ -193,6 +199,8 @@ export default function App() {
   const [permSearch, setPermSearch] = useState("");
   const [permGroup, setPermGroup] = useState<"all" | "repository" | "organization">("all");
   const [customPermJson, setCustomPermJson] = useState("");
+  const [appGrantedPerms, setAppGrantedPerms] = useState<Record<string, GrantedLevel> | null>(null);
+  const [grantedLoading, setGrantedLoading] = useState(false);
 
   // App editor state
   const [appForm, setAppForm] = useState(EMPTY_APP);
@@ -225,6 +233,22 @@ export default function App() {
       setReposLoaded(true);
     } catch {
       setReposLoaded(true);
+    }
+  }, []);
+
+  const loadAppGrantedPerms = useCallback(async (appId: string) => {
+    if (!appId) {
+      setAppGrantedPerms(null);
+      return;
+    }
+    setGrantedLoading(true);
+    try {
+      const res = await apiJson<{ permissions: Record<string, GrantedLevel> }>(`/api/apps/${appId}/permissions`);
+      setAppGrantedPerms(res.permissions || {});
+    } catch {
+      setAppGrantedPerms(null);
+    } finally {
+      setGrantedLoading(false);
     }
   }, []);
 
@@ -279,14 +303,16 @@ export default function App() {
 
   // --- Template Editor Actions ---
   const openCreateTemplate = () => {
+    const defaultAppId = state.apps[0]?.id || "";
     setEditingTplId(null);
-    setTplForm(EMPTY_TEMPLATE(state.apps[0]?.id || ""));
+    setTplForm(EMPTY_TEMPLATE(defaultAppId));
     setManualRepoText("");
     setCustomPermJson("");
     setRegexPreview(null);
     setSelectedPermKeys(new Set());
     setShowTplEditor(true);
     if (!reposLoaded) void loadRepos();
+    void loadAppGrantedPerms(defaultAppId);
   };
 
   const openEditTemplate = (t: TokenTemplate) => {
@@ -299,6 +325,35 @@ export default function App() {
     setSelectedPermKeys(new Set());
     setShowTplEditor(true);
     if (!reposLoaded) void loadRepos();
+    void loadAppGrantedPerms(t.app_id);
+  };
+
+  const saveTemplateAsCopy = async () => {
+    setBusy(true);
+    try {
+      const mergedPerms: Record<string, PermissionLevel> = { ...tplForm.permissions };
+      if (customPermJson.trim()) {
+        Object.assign(mergedPerms, JSON.parse(customPermJson) as Record<string, PermissionLevel>);
+      }
+      const manualFromText = manualRepoText.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+      const finalRepos =
+        tplForm.repo_mode === "manual"
+          ? Array.from(new Set([...tplForm.repositories, ...manualFromText]))
+          : tplForm.repositories;
+      const base = tplForm.name.replace(/-copy(-\d+)?$/, "");
+      const copyName = `${base}-copy`;
+      await apiJson("/api/templates", {
+        method: "POST",
+        body: JSON.stringify({ ...tplForm, name: copyName, permissions: mergedPerms, repositories: finalRepos }),
+      });
+      setShowTplEditor(false);
+      await refreshState();
+      flash("success", `已另存为副本 ${copyName}`);
+    } catch (e) {
+      flash("critical", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const saveTemplate = async () => {
@@ -335,21 +390,44 @@ export default function App() {
     }
   };
 
+  const getEffectiveMax = (key: string): GrantedLevel | undefined => {
+    const staticMax = PERM_MAX_MAP[key];
+    if (appGrantedPerms) {
+      const liveMax = appGrantedPerms[key];
+      if (!liveMax) return undefined;
+      if (!staticMax) return liveMax;
+      return PERM_RANK[liveMax] < PERM_RANK[staticMax] ? liveMax : staticMax;
+    }
+    return staticMax;
+  };
+
   const applyBatchPermLevel = (level: PermissionLevel) => {
     if (!selectedPermKeys.size) return;
     setTplForm((prev) => {
       const next = { ...prev.permissions };
       for (const key of selectedPermKeys) {
-        if (!level) delete next[key];
-        else next[key] = level;
+        if (!level) {
+          delete next[key];
+          continue;
+        }
+        const eff = clampLevel(level, getEffectiveMax(key));
+        if (!eff) delete next[key];
+        else next[key] = eff;
       }
       return { ...prev, permissions: next };
     });
   };
 
-  const applyPermPreset = (preset: "readonly" | "readwrite" | "ci" | "clear") => {
+  const applyPermPreset = (preset: "max" | "readonly" | "readwrite" | "ci" | "clear") => {
     if (preset === "clear") {
       setTplForm((p) => ({ ...p, permissions: {} }));
+    } else if (preset === "max") {
+      const next: Record<string, PermissionLevel> = {};
+      for (const perm of GITHUB_PERMISSIONS) {
+        const eff = getEffectiveMax(perm.key);
+        if (eff) next[perm.key] = eff;
+      }
+      setTplForm((p) => ({ ...p, permissions: next }));
     } else if (preset === "readonly") {
       setTplForm((p) => ({ ...p, permissions: { contents: "read", metadata: "read", pull_requests: "read", issues: "read" } }));
     } else if (preset === "readwrite") {
@@ -386,7 +464,7 @@ export default function App() {
       const rec = await apiJson<IssuedTokenRecord>(`/api/templates/${id}/generate`, { method: "POST" });
       await refreshState();
       setNav("tokens");
-      flash("success", `已签发 ${rec.batch_name}（到期：${rec.expires_at}）`);
+      flash("success", `已签发 ${rec.batch_name} · ${rec.expires_at}${rec.clamped_count ? ` · 自动降级 ${rec.clamped_count} 项` : ""}`);
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -408,7 +486,7 @@ export default function App() {
       setNav("tokens");
       flash(
         res.errors.length ? "info" : "success",
-        `批量签发完成：成功 ${res.results.length} 枚，失败 ${res.errors.length} 枚${res.errors.length ? " (" + res.errors[0].error + ")" : ""}`
+        `批量签发完成：成功 ${res.results.length} 枚，失败 ${res.errors.length} 枚${res.errors.length ? " · " + res.errors[0].error : ""}`
       );
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
@@ -429,6 +507,55 @@ export default function App() {
       setSelectedTplIds(new Set());
       await refreshState();
       flash("success", `已批量删除 ${res.deleted} 个模板`);
+    } catch (e) {
+      flash("critical", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const duplicateSingleTemplate = async (id: string) => {
+    setBusy(true);
+    try {
+      const copy = await apiJson<TokenTemplate>(`/api/templates/${id}/duplicate`, { method: "POST" });
+      await refreshState();
+      flash("success", `已复制模板 ${copy.name}`);
+    } catch (e) {
+      flash("critical", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const batchDuplicateTemplates = async () => {
+    const ids = Array.from(selectedTplIds);
+    if (!ids.length) return;
+    setBusy(true);
+    try {
+      const res = await apiJson<{ created: TokenTemplate[] }>("/api/templates/batch-duplicate", {
+        method: "POST",
+        body: JSON.stringify({ ids }),
+      });
+      setSelectedTplIds(new Set());
+      await refreshState();
+      flash("success", `已批量复制 ${res.created.length} 个模板`);
+    } catch (e) {
+      flash("critical", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const importTemplatesFile = async (file: File) => {
+    setBusy(true);
+    try {
+      const raw = JSON.parse(await file.text());
+      const res = await apiJson<{ imported: number }>("/api/templates/import", {
+        method: "POST",
+        body: JSON.stringify(raw),
+      });
+      await refreshState();
+      flash("success", `已导入 ${res.imported} 个模板`);
     } catch (e) {
       flash("critical", e instanceof Error ? e.message : String(e));
     } finally {
@@ -579,6 +706,25 @@ export default function App() {
     }
   };
 
+  const runAllJobs = async () => {
+    setBusy(true);
+    try {
+      const res = await apiJson<{ results: IssuedTokenRecord[]; errors: Array<{ job: string; error: string }> }>(
+        "/api/automations/run-all",
+        { method: "POST" }
+      );
+      await refreshState();
+      flash(
+        res.errors.length ? "info" : "success",
+        `执行完成：成功 ${res.results.length} 项，失败 ${res.errors.length} 项${res.errors.length ? " · " + res.errors[0].error : ""}`
+      );
+    } catch (e) {
+      flash("critical", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const deleteJob = async (id: string) => {
     await apiJson(`/api/automations/${id}`, { method: "DELETE" });
     await refreshState();
@@ -633,7 +779,7 @@ export default function App() {
               GitHub App Token Studio
             </Heading>
             <Text as="p" size="small" style={{ color: "var(--fgColor-muted)", textAlign: "center" }}>
-              Serverless Cloudflare Workers 控制台。请使用已列入白名单的 GitHub 账号登录后管理预设模板、批量签发与自动吊销。
+              GitHub App Token 管理台
             </Text>
             <Button
               variant="primary"
@@ -791,11 +937,7 @@ export default function App() {
                       New template
                     </Button>
                   </PageHeader.Actions>
-                  <PageHeader.Description>
-                    <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                      预设仓库范围、细粒度权限矩阵、命名正则与可选过期/自动吊销/自动轮换策略，支持多选批量签发。
-                    </Text>
-                  </PageHeader.Description>
+
                 </PageHeader>
 
                 <div style={cardStyle}>
@@ -824,8 +966,35 @@ export default function App() {
                           disabled={!selectedTplIds.size || busy}
                           onClick={batchGenerateTemplates}
                         >
-                          Batch generate ({selectedTplIds.size})
+                          Batch generate{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
                         </Button>
+                        <Button
+                          size="small"
+                          leadingVisual={DuplicateIcon}
+                          disabled={!selectedTplIds.size || busy}
+                          onClick={batchDuplicateTemplates}
+                        >
+                          Batch duplicate{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
+                        </Button>
+                        <Button
+                          size="small"
+                          leadingVisual={UploadIcon}
+                          disabled={busy}
+                          onClick={() => document.getElementById("import-tpl-input")?.click()}
+                        >
+                          Import JSON
+                        </Button>
+                        <input
+                          id="import-tpl-input"
+                          type="file"
+                          accept=".json,application/json"
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void importTemplatesFile(f);
+                            e.target.value = "";
+                          }}
+                        />
                         <Button
                           size="small"
                           leadingVisual={DownloadIcon}
@@ -841,7 +1010,7 @@ export default function App() {
                           disabled={!selectedTplIds.size || busy}
                           onClick={batchDeleteTemplates}
                         >
-                          Batch delete ({selectedTplIds.size})
+                          Batch delete{selectedTplIds.size ? ` ${selectedTplIds.size}` : ""}
                         </Button>
                       </Stack>
                     </Stack>
@@ -887,17 +1056,17 @@ export default function App() {
                                   <Label variant="accent">{app?.name || "未绑定 App"}</Label>
                                   <Label variant={tpl.expiry_mode === "natural" ? "secondary" : tpl.expiry_mode === "auto_revoke" ? "attention" : "done"}>
                                     {tpl.expiry_mode === "natural"
-                                      ? "自然过期 (1h)"
+                                      ? "Natural 1h"
                                       : tpl.expiry_mode === "auto_revoke"
-                                        ? `定时吊销 (${tpl.ttl_value} ${tpl.ttl_unit})`
-                                        : `自动轮换 (${tpl.ttl_value} ${tpl.ttl_unit} / 每 ${tpl.rotate_interval_min}m)`}
+                                        ? `Auto-revoke ${tpl.ttl_value}${tpl.ttl_unit[0]}`
+                                        : `Auto-rotate ${tpl.ttl_value}${tpl.ttl_unit[0]} / ${tpl.rotate_interval_min}m`}
                                   </Label>
                                   <Label variant="secondary">
                                     {tpl.repo_mode === "all"
-                                      ? "全部授权仓库"
+                                      ? "All repos"
                                       : tpl.repo_mode === "manual"
-                                        ? `指定仓库 (${tpl.repositories.length})`
-                                        : `正则匹配: ${tpl.repo_include_regex || "*"}`}
+                                        ? `${tpl.repositories.length} repos`
+                                        : tpl.repo_include_regex || "*"}
                                   </Label>
                                 </Stack>
                                 {tpl.description && (
@@ -929,6 +1098,14 @@ export default function App() {
                               >
                                 Generate token
                               </Button>
+                              <Button
+                                size="small"
+                                leadingVisual={DuplicateIcon}
+                                disabled={busy}
+                                onClick={() => duplicateSingleTemplate(tpl.id)}
+                              >
+                                Duplicate
+                              </Button>
                               <Button size="small" onClick={() => openEditTemplate(tpl)}>
                                 Edit
                               </Button>
@@ -953,6 +1130,11 @@ export default function App() {
                   </PageHeader.TitleArea>
                   <PageHeader.Actions>
                     <Button onClick={() => setShowTplEditor(false)}>Cancel</Button>
+                    {editingTplId && (
+                      <Button disabled={busy || !tplForm.name.trim()} onClick={saveTemplateAsCopy}>
+                        Save as copy
+                      </Button>
+                    )}
                     <Button variant="primary" disabled={busy || !tplForm.name.trim()} onClick={saveTemplate}>
                       Save template
                     </Button>
@@ -977,16 +1159,20 @@ export default function App() {
                           />
                         </FormControl>
                         <FormControl required style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>Resource owner (GitHub App)</FormControl.Label>
+                          <FormControl.Label>GitHub App</FormControl.Label>
                           <Select
                             block
                             value={tplForm.app_id}
-                            onChange={(e) => setTplForm({ ...tplForm, app_id: e.target.value })}
+                            onChange={(e) => {
+                              const nextAppId = e.target.value;
+                              setTplForm({ ...tplForm, app_id: nextAppId });
+                              void loadAppGrantedPerms(nextAppId);
+                            }}
                           >
-                            <Select.Option value="">-- 请选择已配置的 GitHub App --</Select.Option>
+                            <Select.Option value="">Select App</Select.Option>
                             {state.apps.map((a) => (
                               <Select.Option key={a.id} value={a.id}>
-                                {a.name} ({a.client_id})
+                                {a.name} · {a.client_id}
                               </Select.Option>
                             ))}
                           </Select>
@@ -999,7 +1185,7 @@ export default function App() {
                           block
                           value={tplForm.description}
                           onChange={(e) => setTplForm({ ...tplForm, description: e.target.value })}
-                          placeholder="说明此模板的用途与最小权限原则"
+                          placeholder="Optional"
                         />
                       </FormControl>
 
@@ -1017,7 +1203,7 @@ export default function App() {
                           </FormControl.Caption>
                         </FormControl>
                         <FormControl style={{ flex: 1, minWidth: "220px" }}>
-                          <FormControl.Label>Batch name validation regex (optional)</FormControl.Label>
+                          <FormControl.Label>Batch name regex</FormControl.Label>
                           <TextInput
                             block
                             value={tplForm.name_regex}
@@ -1035,7 +1221,7 @@ export default function App() {
                   <div style={cardHeaderStyle}>
                     <Stack direction="horizontal" align="center" gap="condensed">
                       <ClockIcon />
-                      <Text weight="semibold">Expiration &amp; Automated Lifecycle (零硬编码可配置)</Text>
+                      <Text weight="semibold">Expiration &amp; Lifecycle</Text>
                     </Stack>
                   </div>
                   <div style={{ padding: "16px" }}>
@@ -1050,9 +1236,9 @@ export default function App() {
                               setTplForm({ ...tplForm, expiry_mode: e.target.value as TokenTemplate["expiry_mode"] })
                             }
                           >
-                            <Select.Option value="natural">Natural expiration (GitHub 默认 1 小时，不自动吊销)</Select.Option>
-                            <Select.Option value="auto_revoke">Custom TTL + Auto-revoke (比 GitHub 更细粒度，到点自动吊销)</Select.Option>
-                            <Select.Option value="auto_rotate">Extended window + Auto-rotate (超 1 小时自动续签轮换)</Select.Option>
+                            <Select.Option value="natural">Natural 1h</Select.Option>
+                            <Select.Option value="auto_revoke">Auto-revoke</Select.Option>
+                            <Select.Option value="auto_rotate">Auto-rotate</Select.Option>
                           </Select>
                         </FormControl>
 
@@ -1077,9 +1263,9 @@ export default function App() {
                                   setTplForm({ ...tplForm, ttl_unit: e.target.value as TokenTemplate["ttl_unit"] })
                                 }
                               >
-                                <Select.Option value="seconds">Seconds (秒)</Select.Option>
-                                <Select.Option value="minutes">Minutes (分钟)</Select.Option>
-                                <Select.Option value="hours">Hours (小时)</Select.Option>
+                                <Select.Option value="seconds">Seconds</Select.Option>
+                                <Select.Option value="minutes">Minutes</Select.Option>
+                                <Select.Option value="hours">Hours</Select.Option>
                               </Select>
                             </FormControl>
                           </>
@@ -1087,7 +1273,7 @@ export default function App() {
 
                         {tplForm.expiry_mode === "auto_rotate" && (
                           <FormControl style={{ width: "170px" }}>
-                            <FormControl.Label>Rotate interval (1-55m)</FormControl.Label>
+                            <FormControl.Label>Rotate interval min</FormControl.Label>
                             <TextInput
                               block
                               type="number"
@@ -1140,9 +1326,9 @@ export default function App() {
                             setTplForm({ ...tplForm, repo_mode: e.target.value as TokenTemplate["repo_mode"] })
                           }
                         >
-                          <Select.Option value="all">All repositories (App 已安装授权的全部仓库)</Select.Option>
-                          <Select.Option value="manual">Only select repositories (多选勾选指定仓库)</Select.Option>
-                          <Select.Option value="regex">Dynamic regex filter (按正则与属性动态匹配)</Select.Option>
+                          <Select.Option value="all">All repositories</Select.Option>
+                          <Select.Option value="manual">Selected repositories</Select.Option>
+                          <Select.Option value="regex">Regex filter</Select.Option>
                         </Select>
                       </FormControl>
 
@@ -1239,7 +1425,7 @@ export default function App() {
                           )}
 
                           <FormControl>
-                            <FormControl.Label>Extra repository names (comma or newline separated)</FormControl.Label>
+                            <FormControl.Label>Extra repository names</FormControl.Label>
                             <TextInput
                               block
                               value={manualRepoText}
@@ -1327,10 +1513,17 @@ export default function App() {
                         <Stack direction="horizontal" align="center" gap="condensed">
                           <ShieldCheckIcon />
                           <Text weight="semibold">
-                            Permissions ({Object.values(tplForm.permissions).filter(Boolean).length} / {GITHUB_PERMISSIONS.length} enabled)
+                            Permissions {Object.values(tplForm.permissions).filter(Boolean).length}/{GITHUB_PERMISSIONS.length}
                           </Text>
+                          {grantedLoading && <Spinner size="small" />}
+                          {!grantedLoading && appGrantedPerms && (
+                            <Label size="small" variant="success">
+                              App granted {Object.keys(appGrantedPerms).length}
+                            </Label>
+                          )}
                         </Stack>
                         <ButtonGroup>
+                          <Button size="small" variant="primary" onClick={() => applyPermPreset("max")}>Max granted</Button>
                           <Button size="small" onClick={() => applyPermPreset("readonly")}>Read-only</Button>
                           <Button size="small" onClick={() => applyPermPreset("readwrite")}>Repo Write</Button>
                           <Button size="small" onClick={() => applyPermPreset("ci")}>CI / Actions</Button>
@@ -1352,7 +1545,7 @@ export default function App() {
                               setSelectedPermKeys(next);
                             }}
                           />
-                          <Text size="small">批量设权 ({selectedPermKeys.size} 已选):</Text>
+                          <Text size="small">Batch {selectedPermKeys.size}</Text>
                           <ButtonGroup>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("read")}>
                               Read
@@ -1361,10 +1554,10 @@ export default function App() {
                               Write
                             </Button>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("admin")}>
-                              Admin
+                              Max
                             </Button>
                             <Button size="small" disabled={!selectedPermKeys.size} onClick={() => applyBatchPermLevel("")}>
-                              No access
+                              Clear
                             </Button>
                           </ButtonGroup>
                         </Stack>
@@ -1395,6 +1588,11 @@ export default function App() {
                     {filteredPerms.map((p) => {
                       const val = tplForm.permissions[p.key] || "";
                       const checked = selectedPermKeys.has(p.key);
+                      const effMax = getEffectiveMax(p.key);
+                      const allowedLevels = effMax
+                        ? p.levels.filter((lv) => PERM_RANK[lv] <= PERM_RANK[effMax])
+                        : [];
+                      const displayVal = val && effMax ? clampLevel(val, effMax) : "";
                       return (
                         <div key={p.key} style={rowStyle}>
                           <Stack direction="horizontal" align="center" justify="space-between" gap="normal">
@@ -1417,9 +1615,14 @@ export default function App() {
                                   <Label size="small" variant="secondary">
                                     {p.group}
                                   </Label>
+                                  {appGrantedPerms && (
+                                    <Label size="small" variant={effMax ? "accent" : "secondary"}>
+                                      {effMax ? `max ${effMax}` : "unavailable"}
+                                    </Label>
+                                  )}
                                   {val && (
-                                    <Label size="small" variant={val === "admin" ? "danger" : val === "write" ? "attention" : "success"}>
-                                      {val}
+                                    <Label size="small" variant={displayVal === "admin" ? "danger" : displayVal === "write" ? "attention" : "success"}>
+                                      {displayVal || "omitted"}
                                     </Label>
                                   )}
                                 </Stack>
@@ -1431,7 +1634,8 @@ export default function App() {
                             <Select
                               size="small"
                               aria-label={`${p.label} access`}
-                              value={val}
+                              disabled={!allowedLevels.length}
+                              value={displayVal}
                               onChange={(e) => {
                                 const level = e.target.value as PermissionLevel;
                                 setTplForm((prev) => {
@@ -1443,9 +1647,9 @@ export default function App() {
                               }}
                             >
                               <Select.Option value="">No access</Select.Option>
-                              <Select.Option value="read">Read-only</Select.Option>
-                              <Select.Option value="write">Read and write</Select.Option>
-                              <Select.Option value="admin">Admin</Select.Option>
+                              {allowedLevels.includes("read") && <Select.Option value="read">Read</Select.Option>}
+                              {allowedLevels.includes("write") && <Select.Option value="write">Write</Select.Option>}
+                              {allowedLevels.includes("admin") && <Select.Option value="admin">Admin</Select.Option>}
                             </Select>
                           </Stack>
                         </div>
@@ -1455,7 +1659,7 @@ export default function App() {
 
                   <div style={{ padding: "12px 16px", backgroundColor: "var(--bgColor-muted)" }}>
                     <FormControl>
-                      <FormControl.Label>Extra custom permissions JSON (optional)</FormControl.Label>
+                      <FormControl.Label>Custom permissions JSON</FormControl.Label>
                       <TextInput
                         block
                         size="small"
@@ -1499,15 +1703,30 @@ export default function App() {
                           有效 {activeTokens.length} 枚 / 共 {state.issued_tokens.length} 条记录
                         </Text>
                       </Stack>
-                      <Button
-                        size="small"
-                        variant="danger"
-                        leadingVisual={TrashIcon}
-                        disabled={!selectedTokenIds.size || busy}
-                        onClick={batchRevokeTokens}
-                      >
-                        Batch revoke ({selectedTokenIds.size})
-                      </Button>
+                      <Stack direction="horizontal" gap="condensed">
+                        <Button
+                          size="small"
+                          leadingVisual={CopyIcon}
+                          disabled={!state.issued_tokens.length}
+                          onClick={() => {
+                            const list = selectedTokenIds.size
+                              ? state.issued_tokens.filter((t) => selectedTokenIds.has(t.id))
+                              : activeTokens;
+                            void copyText(JSON.stringify(list, null, 2), "tokens-json");
+                          }}
+                        >
+                          Copy JSON
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="danger"
+                          leadingVisual={TrashIcon}
+                          disabled={!selectedTokenIds.size || busy}
+                          onClick={batchRevokeTokens}
+                        >
+                          Batch revoke{selectedTokenIds.size ? ` ${selectedTokenIds.size}` : ""}
+                        </Button>
+                      </Stack>
                     </Stack>
                   </div>
 
@@ -1540,6 +1759,7 @@ export default function App() {
                               </Label>
                               <Label variant="secondary">{tok.template_name}</Label>
                               <Label variant="secondary">{tok.trigger}</Label>
+                              {tok.clamped_count ? <Label variant="attention">clamped {tok.clamped_count}</Label> : null}
                             </Stack>
                             <Stack direction="horizontal" gap="condensed" wrap="wrap">
                               <ButtonGroup>
@@ -1612,8 +1832,18 @@ export default function App() {
               <Stack gap="normal">
                 <PageHeader>
                   <PageHeader.TitleArea>
-                    <PageHeader.Title as="h2">Scheduled Automations (Cloudflare Cron)</PageHeader.Title>
+                    <PageHeader.Title as="h2">Automations</PageHeader.Title>
                   </PageHeader.TitleArea>
+                  <PageHeader.Actions>
+                    <Button
+                      variant="primary"
+                      leadingVisual={PlayIcon}
+                      disabled={busy || !state.automations.some((j) => j.enabled)}
+                      onClick={runAllJobs}
+                    >
+                      Run all enabled
+                    </Button>
+                  </PageHeader.Actions>
                 </PageHeader>
 
                 <div style={cardStyle}>
@@ -1657,8 +1887,8 @@ export default function App() {
                             }
                           >
                             <Select.Option value="interval">Interval</Select.Option>
-                            <Select.Option value="daily">Daily (UTC)</Select.Option>
-                            <Select.Option value="weekly">Weekly (UTC)</Select.Option>
+                            <Select.Option value="daily">Daily UTC</Select.Option>
+                            <Select.Option value="weekly">Weekly UTC</Select.Option>
                           </Select>
                         </FormControl>
                         {jobForm.trigger_type === "interval" ? (
@@ -1690,7 +1920,7 @@ export default function App() {
                           </>
                         ) : (
                           <FormControl style={{ width: "130px" }}>
-                            <FormControl.Label>Time (HH:MM)</FormControl.Label>
+                            <FormControl.Label>Time HH:MM</FormControl.Label>
                             <TextInput
                               block
                               value={jobForm.time_of_day}
@@ -1761,11 +1991,7 @@ export default function App() {
                   <PageHeader.TitleArea>
                     <PageHeader.Title as="h2">GitHub Apps &amp; Encrypted Private Keys</PageHeader.Title>
                   </PageHeader.TitleArea>
-                  <PageHeader.Description>
-                    <Text size="small" style={{ color: "var(--fgColor-muted)" }}>
-                      私钥经 Worker 侧 AES-GCM-256 加密后存入 Cloudflare KV，前端不回显明文。
-                    </Text>
-                  </PageHeader.Description>
+
                 </PageHeader>
 
                 <div style={cardStyle}>
@@ -1937,7 +2163,7 @@ export default function App() {
                           />
                         </FormControl>
                         <FormControl style={{ width: "200px" }}>
-                          <FormControl.Label>App JWT duration (1-10 min)</FormControl.Label>
+                          <FormControl.Label>JWT duration min</FormControl.Label>
                           <TextInput
                             block
                             type="number"
@@ -1974,7 +2200,7 @@ export default function App() {
                             />
                           </FormControl>
                           <FormControl>
-                            <FormControl.Label>Webhook custom headers (JSON)</FormControl.Label>
+                            <FormControl.Label>Webhook headers JSON</FormControl.Label>
                             <Textarea
                               block
                               rows={3}
