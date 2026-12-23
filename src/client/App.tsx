@@ -305,7 +305,7 @@ export function App() {
       audit: auditRaw,
       settings: { ...EMPTY_STATE.settings, ...(data?.settings && typeof data.settings === "object" ? data.settings : {}) },
     });
-    if (typeof data?.session_expires_at === "string") setSessionExpiresAt(data.session_expires_at);
+    setSessionExpiresAt(typeof data?.session_expires_at === "string" ? data.session_expires_at : "persistent");
     if (data?.quota && typeof data.quota === "object") setQuota(data.quota as QuotaUsage);
   }, []);
 
@@ -2521,7 +2521,7 @@ export function App() {
                       <Stack direction="horizontal" gap="condensed" wrap="wrap">
                         {sessionExpiresAt && (
                           <Label variant="accent">
-                            {locale === "zh" ? "登录有效期至" : "Session expires"}: {formatLocalDateTime(sessionExpiresAt, locale)}
+                            {sessionExpiresAt === "persistent" ? (locale === "zh" ? "登录态：长期有效（仅 GitHub 吊销或管理员踢出失效）" : "Session: Persistent (until GitHub revokes or admin kicks)") : `${locale === "zh" ? "登录有效期至" : "Session expires"}: ${formatLocalDateTime(sessionExpiresAt, locale)}`}
                           </Label>
                         )}
                         {quota && (
@@ -2621,8 +2621,8 @@ export function App() {
                           <TextInput block type="number" min={1} max={10000} value={String(adminPolicy.daily_issue_limit)} onChange={(e) => setAdminPolicy({ ...adminPolicy, daily_issue_limit: Math.max(1, Number(e.target.value) || 1) })} />
                         </FormControl>
                         <FormControl>
-                          <FormControl.Label>{locale === "zh" ? "登录有效期（小时，滑动续期）" : "Session TTL (hours, sliding)"}</FormControl.Label>
-                          <TextInput block type="number" min={1} max={720} value={String(adminPolicy.session_ttl_hours)} onChange={(e) => setAdminPolicy({ ...adminPolicy, session_ttl_hours: Math.max(1, Number(e.target.value) || 1) })} />
+                          <FormControl.Label>{locale === "zh" ? "普通用户会话 TTL（0=永久/400天，管理员恒定永久）" : "User Session TTL (0=persistent/400d, admin always max)"}</FormControl.Label>
+                          <TextInput block type="number" min={0} max={9600} value={String(adminPolicy.session_ttl_hours)} onChange={(e) => setAdminPolicy({ ...adminPolicy, session_ttl_hours: Math.max(0, Number(e.target.value) || 0) })} />
                         </FormControl>
                         <FormControl>
                           <FormControl.Label>{locale === "zh" ? "单用户最大 App 数" : "Max Apps / User"}</FormControl.Label>
@@ -2673,6 +2673,24 @@ export function App() {
                           </Stack>
                           <Stack direction="horizontal" align="center" gap="condensed">
                             <GuideText>{formatLocalDateTime(u.last_seen_at, locale)}</GuideText>
+                            <Button
+                              size="small"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await apiFetch(`/api/admin/tenants/${encodeURIComponent(u.tenant_id)}/kick`, { method: "POST" });
+                                  flash("success", locale === "zh" ? `已强制踢出 ${u.login} 的当前登录态` : `Kicked ${u.login}`);
+                                  await loadAdminOverview();
+                                } catch (e: any) {
+                                  flash("critical", e.message);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              {locale === "zh" ? "踢下线" : "Kick"}
+                            </Button>
                             {u.login.toLowerCase() !== user.login.toLowerCase() && (
                               <Button
                                 size="small"

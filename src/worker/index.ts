@@ -34,6 +34,8 @@ import {
   loadCronActiveTenants,
   loadLegacyStoreRaw,
   loadTenantRegistry,
+  getTenantRevokedAfter,
+  kickTenantSession,
   loadTenantStore,
   lookupProxyTokenIndex,
   normalizeJob,
@@ -53,7 +55,8 @@ interface SessionData {
   user: UserInfo;
   gh_token_enc?: string;
   iat: number;
-  exp: number;
+  exp: number; // 0 means persistent until GitHub revokes or admin kicks
+  cookie_refreshed_at?: number;
 }
 
 class HttpError extends Error {
@@ -72,6 +75,8 @@ const MAX_LEASE_SEC = 365 * 86400;
 const repoListCache = new Map<string, { ts: number; items: RepoItem[] }>();
 const installMetaTokenCache = new Map<string, { token: string; expMs: number }>();
 const upstreamProxyCache = new Map<string, { token: string; expires_at: string; expMs: number }>();
+const githubAuthCheckCache = new Map<string, { ts: number; valid: boolean }>();
+const MAX_COOKIE_AGE_SEC = 400 * 86400; // RFC 6265bis browser max (400 days)
 
 function nowIso(): string {
   return new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
@@ -978,13 +983,14 @@ app.all("/proxy/api/*", async (c) => {
 async function setSessionCookie(c: AppContext, sess: SessionData, ttlSec: number) {
   const origin = new URL(c.req.url).origin;
   const sessSecret = getSecret(c.env, "SESSION_SECRET");
+  const cookieMaxAge = ttlSec <= 0 ? MAX_COOKIE_AGE_SEC : Math.min(MAX_COOKIE_AGE_SEC, ttlSec);
   const token = await signSession(sess as unknown as Record<string, unknown>, sessSecret);
   setCookie(c, "gh_studio_session", token, {
     httpOnly: true,
     secure: origin.startsWith("https"),
     sameSite: "Lax",
     path: "/",
-    maxAge: ttlSec,
+    maxAge: cookieMaxAge,
   });
 }
 
@@ -1053,8 +1059,10 @@ async function handleOAuthCallback(c: AppContext) {
   });
 
   const encKey = getSecret(c.env, "ENCRYPTION_KEY");
-  const ttlSec = Math.max(3600, policy.session_ttl_hours * 3600);
+  const isPersistent = admin || policy.session_ttl_hours <= 0;
+  const ttlSec = isPersistent ? 0 : Math.min(MAX_COOKIE_AGE_SEC, Math.max(3600, policy.session_ttl_hours * 3600));
   const nowMs = Date.now();
+  githubAuthCheckCache.set(tenantId, { ts: nowMs, valid: true });
   const sess: SessionData = {
     tenant_id: tenantId,
     user: {
@@ -1066,7 +1074,8 @@ async function handleOAuthCallback(c: AppContext) {
     },
     gh_token_enc: await encryptSecret(tokenJson.access_token, encKey),
     iat: nowMs,
-    exp: nowMs + ttlSec * 1000,
+    exp: isPersistent ? 0 : nowMs + ttlSec * 1000,
+    cookie_refreshed_at: nowMs,
   };
   await setSessionCookie(c, sess, ttlSec);
   c.header("Cache-Control", "no-store");
@@ -1103,13 +1112,62 @@ app.use("*", async (c, next) => {
         sess.user.is_admin = isAdminLogin(c.env, sess.user.login);
         c.set("session", sess);
 
-        // Sliding session refresh: if >50% of TTL has elapsed, silently extend cookie
+        // 1. Check admin-initiated kick (only explicit kick invalidates session)
+        const revokedAfter = await getTenantRevokedAfter(c.env, sess.tenant_id);
+        if (revokedAfter > 0 && (sess.iat || 0) < revokedAfter) {
+          deleteCookie(c, "gh_studio_session", { path: "/" });
+          c.set("session", null);
+          return next();
+        }
+
+        // 2. Lazy GitHub revocation check (only if GitHub explicitly returns 401; cached 15 min; network/5xx never kicks)
+        if (sess.gh_token_enc && c.env.ENCRYPTION_KEY && c.req.path.startsWith("/api/")) {
+          const cachedAuth = githubAuthCheckCache.get(sess.tenant_id);
+          if (!cachedAuth || Date.now() - cachedAuth.ts > 15 * 60_000) {
+            try {
+              const ghTok = await decryptSecret(sess.gh_token_enc, c.env.ENCRYPTION_KEY);
+              const checkRes = await ghFetch(
+                "https://api.github.com/user",
+                { headers: { Authorization: `Bearer ${ghTok}` } },
+                "2026-03-10"
+              );
+              if (checkRes.status === 401) {
+                githubAuthCheckCache.set(sess.tenant_id, { ts: Date.now(), valid: false });
+                deleteCookie(c, "gh_studio_session", { path: "/" });
+                c.set("session", null);
+                return next();
+              }
+              if (checkRes.ok) {
+                githubAuthCheckCache.set(sess.tenant_id, { ts: Date.now(), valid: true });
+              }
+            } catch {
+              // Transient network error never revokes session
+            }
+          } else if (!cachedAuth.valid) {
+            deleteCookie(c, "gh_studio_session", { path: "/" });
+            c.set("session", null);
+            return next();
+          }
+        }
+
+        // 3. Keep browser cookie alive at max 400 days (admin always persistent; non-admin respects policy)
         const policy = await loadAdminPolicy(c.env);
-        const ttlMs = Math.max(3600_000, policy.session_ttl_hours * 3600_000);
-        if (sess.exp - Date.now() < ttlMs * 0.5) {
-          sess.iat = Date.now();
-          sess.exp = Date.now() + ttlMs;
-          await setSessionCookie(c, sess, Math.floor(ttlMs / 1000));
+        const isPersistent = Boolean(sess.user.is_admin) || policy.session_ttl_hours <= 0;
+        const nowMs = Date.now();
+        if (isPersistent) {
+          sess.exp = 0;
+          if (!sess.cookie_refreshed_at || nowMs - sess.cookie_refreshed_at > 24 * 3600_000) {
+            sess.cookie_refreshed_at = nowMs;
+            await setSessionCookie(c, sess, 0);
+          }
+        } else {
+          const ttlSec = Math.min(MAX_COOKIE_AGE_SEC, Math.max(3600, policy.session_ttl_hours * 3600));
+          const ttlMs = ttlSec * 1000;
+          if (!sess.exp || sess.exp - nowMs < ttlMs * 0.5) {
+            sess.exp = nowMs + ttlMs;
+            sess.cookie_refreshed_at = nowMs;
+            await setSessionCookie(c, sess, ttlSec);
+          }
         }
       } else {
         c.set("session", null);
@@ -1156,7 +1214,7 @@ app.get("/api/me", async (c) => {
   return c.json({
     authenticated: true,
     user: sess.user,
-    session_expires_at: new Date(sess.exp).toISOString(),
+    session_expires_at: sess.exp && sess.exp > 0 ? new Date(sess.exp).toISOString() : null,
     access_mode: policy.access_mode,
   });
 });
@@ -1225,7 +1283,7 @@ app.get("/api/state", async (c) => {
   const { sess, store, policy } = await loadCurrentStore(c);
   return c.json({
     user: sess.user,
-    session_expires_at: new Date(sess.exp).toISOString(),
+    session_expires_at: sess.exp && sess.exp > 0 ? new Date(sess.exp).toISOString() : null,
     quota: buildQuotaUsage(store, policy),
     apps: store.apps.map(({ pem_encrypted: _p, ...rest }) => rest),
     templates: store.templates,
@@ -1745,10 +1803,17 @@ app.put("/api/admin/policy", async (c) => {
     daily_issue_limit: Math.max(1, Math.min(10000, Number(body.daily_issue_limit ?? current.daily_issue_limit))),
     rate_limit_rpm: Math.max(5, Math.min(1000, Number(body.rate_limit_rpm ?? current.rate_limit_rpm))),
     max_concurrency_per_user: Math.max(1, Math.min(50, Number(body.max_concurrency_per_user ?? current.max_concurrency_per_user))),
-    session_ttl_hours: Math.max(1, Math.min(720, Number(body.session_ttl_hours ?? current.session_ttl_hours))),
+    session_ttl_hours: Math.max(0, Math.min(9600, Number(body.session_ttl_hours ?? current.session_ttl_hours))),
   };
   await saveAdminPolicy(c.env, next);
   return c.json(next);
+});
+
+app.post("/api/admin/tenants/:tenant_id/kick", async (c) => {
+  const targetId = c.req.param("tenant_id");
+  const kickedAt = await kickTenantSession(c.env, targetId);
+  githubAuthCheckCache.delete(targetId);
+  return c.json({ ok: true, tenant_id: targetId, session_revoked_after: kickedAt });
 });
 
 // ==================== STATIC ASSETS ====================

@@ -196,6 +196,6 @@ export async function verifySession<T>(token: string, secret: string): Promise<T
   const ok = await crypto.subtle.verify("HMAC", key, b64urlDecode(sig) as BufferSource, te.encode(body));
   if (!ok) return null;
   const parsed = JSON.parse(td.decode(b64urlDecode(body)));
-  if (parsed.exp && Date.now() > parsed.exp) return null;
+  if (parsed.exp && parsed.exp > 0 && Date.now() > parsed.exp) return null;
   return parsed as T;
 }

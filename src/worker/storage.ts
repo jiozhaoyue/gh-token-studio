@@ -228,7 +228,7 @@ function envDefaultPolicy(env: WorkerEnv): AdminPolicy {
     daily_issue_limit: Math.max(1, Number(env.DAILY_ISSUE_LIMIT || 100)),
     rate_limit_rpm: Math.max(5, Number(env.RATE_LIMIT_RPM || 60)),
     max_concurrency_per_user: Math.max(1, Number(env.MAX_CONCURRENCY_PER_USER || 5)),
-    session_ttl_hours: Math.max(1, Math.min(720, Number(env.SESSION_TTL_HOURS || 168))),
+    session_ttl_hours: Math.max(0, Math.min(9600, Number(env.SESSION_TTL_HOURS ?? 0))),
   };
 }
 
@@ -261,7 +261,7 @@ export async function loadAdminPolicy(env: WorkerEnv, bypassCache = false): Prom
         daily_issue_limit: Math.max(1, Math.min(10000, Number(raw.daily_issue_limit ?? base.daily_issue_limit))),
         rate_limit_rpm: Math.max(5, Math.min(1000, Number(raw.rate_limit_rpm ?? base.rate_limit_rpm))),
         max_concurrency_per_user: Math.max(1, Math.min(50, Number(raw.max_concurrency_per_user ?? base.max_concurrency_per_user))),
-        session_ttl_hours: Math.max(1, Math.min(720, Number(raw.session_ttl_hours ?? base.session_ttl_hours))),
+        session_ttl_hours: Math.max(0, Math.min(9600, Number(raw.session_ttl_hours ?? base.session_ttl_hours))),
       };
       policyCache = { ts: now, data: merged };
       return merged;
@@ -289,6 +289,39 @@ export async function loadTenantRegistry(env: WorkerEnv): Promise<Record<string,
   return {};
 }
 
+export async function kickTenantSession(env: WorkerEnv, tenantId: string): Promise<number> {
+  const reg = await loadTenantRegistry(env);
+  const now = Date.now();
+  if (reg[tenantId]) {
+    reg[tenantId].session_revoked_after = now;
+  } else {
+    reg[tenantId] = {
+      tenant_id: tenantId,
+      login: tenantId,
+      name: tenantId,
+      avatar_url: "",
+      created_at: new Date(now).toISOString(),
+      last_seen_at: new Date(now).toISOString(),
+      daily_issue_date: todayUtcDate(),
+      daily_issues: 0,
+      session_revoked_after: now,
+    };
+  }
+  await env.GH_TOKEN_KV.put(ADMIN_USERS_KEY, JSON.stringify(reg));
+  registryCache = { ts: now, data: reg };
+  return now;
+}
+
+let registryCache: { ts: number; data: Record<string, TenantSummary> } | null = null;
+
+export async function getTenantRevokedAfter(env: WorkerEnv, tenantId: string): Promise<number> {
+  const now = Date.now();
+  if (!registryCache || now - registryCache.ts > 30_000) {
+    registryCache = { ts: now, data: await loadTenantRegistry(env) };
+  }
+  return Number(registryCache.data[tenantId]?.session_revoked_after || 0);
+}
+
 export async function touchTenantRegistry(
   env: WorkerEnv,
   tenantId: string,
@@ -307,6 +340,7 @@ export async function touchTenantRegistry(
     created_at: existing?.created_at || nowIso,
     last_seen_at: nowIso,
     daily_issue_date: today,
+    session_revoked_after: existing?.session_revoked_after,
     daily_issues:
       dailyIssues !== undefined
         ? dailyIssues
@@ -324,6 +358,7 @@ export async function touchTenantRegistry(
   if (shouldWrite) {
     reg[tenantId] = next;
     await env.GH_TOKEN_KV.put(ADMIN_USERS_KEY, JSON.stringify(reg));
+    registryCache = { ts: Date.now(), data: reg };
   }
   return next;
 }

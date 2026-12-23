@@ -204,6 +204,7 @@ export interface TenantSummary {
   last_seen_at: string;
   daily_issue_date: string;
   daily_issues: number;
+  session_revoked_after?: number;
 }
 
 export interface QuotaUsage {
