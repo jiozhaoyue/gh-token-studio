@@ -5,48 +5,55 @@ import {
   PERM_MAX_MAP,
   PERM_RANK,
   clampLevel,
+  type AdminPolicy,
   type AppConfig,
-  type AuditLog,
-  type AutomationJob,
-  type ExpiryMode,
-  type ExpiryTarget,
-  type GlobalSettings,
   type GrantedLevel,
   type IssuedTokenRecord,
   type PermissionLevel,
+  type QuotaUsage,
   type RepoItem,
   type TokenTemplate,
-  type TtlUnit,
   type UserInfo,
 } from "../shared/types";
-import { decryptSecret, encryptSecret, signGitHubAppJwt, signSession, verifySession } from "./crypto";
-
-interface Env {
-  ASSETS: Fetcher;
-  GH_TOKEN_KV: KVNamespace;
-  GITHUB_OAUTH_CLIENT_ID?: string;
-  GITHUB_OAUTH_CLIENT_SECRET?: string;
-  SESSION_SECRET?: string;
-  ENCRYPTION_KEY?: string;
-  ALLOWED_GITHUB_USERS?: string;
-  GITHUB_API_VERSION?: string;
-  DEV_BYPASS_AUTH?: string;
-}
+import {
+  decryptTenantSecret,
+  encryptSecret,
+  decryptSecret,
+  encryptTenantSecret,
+  signGitHubAppJwt,
+  signSession,
+  verifySession,
+} from "./crypto";
+import {
+  acquireGuardSlot,
+  computeTtlSec,
+  getAdminLogins,
+  indexProxyToken,
+  isAdminLogin,
+  loadAdminPolicy,
+  loadCronActiveTenants,
+  loadLegacyStoreRaw,
+  loadTenantRegistry,
+  loadTenantStore,
+  lookupProxyTokenIndex,
+  normalizeJob,
+  normalizeTemplate,
+  removeProxyTokenIndex,
+  saveAdminPolicy,
+  saveLegacyStoreRaw,
+  saveTenantStore,
+  todayUtcDate,
+  touchTenantRegistry,
+  type StoreData,
+  type WorkerEnv,
+} from "./storage";
 
 interface SessionData {
+  tenant_id: string;
   user: UserInfo;
   gh_token_enc?: string;
+  iat: number;
   exp: number;
-}
-
-interface StoreData {
-  apps: AppConfig[];
-  templates: TokenTemplate[];
-  automations: AutomationJob[];
-  tokens: IssuedTokenRecord[];
-  logs: AuditLog[];
-  settings: GlobalSettings;
-  seq: Record<string, number>;
 }
 
 class HttpError extends Error {
@@ -58,17 +65,13 @@ class HttpError extends Error {
   }
 }
 
-const DEFAULT_SETTINGS: GlobalSettings = {
-  api_version: "2026-03-10",
-  jwt_duration_min: 5,
-  webhook_enabled: false,
-  webhook_url: "",
-  webhook_headers: {},
-};
-
-const STORE_KEY = "studio:state:v1";
 const MAX_AUTO_REVOKE_SEC = 59 * 60;
 const MAX_LEASE_SEC = 365 * 86400;
+
+// In-isolate hot caches (zero KV cost, eliminates GitHub/KV bottlenecks)
+const repoListCache = new Map<string, { ts: number; items: RepoItem[] }>();
+const installMetaTokenCache = new Map<string, { token: string; expMs: number }>();
+const upstreamProxyCache = new Map<string, { token: string; expires_at: string; expMs: number }>();
 
 function nowIso(): string {
   return new Date().toISOString().replace("T", " ").slice(0, 19) + "Z";
@@ -82,7 +85,7 @@ function generateProxyToken(): string {
   return `ghts_${b64}`;
 }
 
-function getSecret(env: Env, key: "SESSION_SECRET" | "ENCRYPTION_KEY"): string {
+function getSecret(env: WorkerEnv, key: "SESSION_SECRET" | "ENCRYPTION_KEY"): string {
   const val = env[key];
   if (val && val.length >= 16) return val;
   if (env.DEV_BYPASS_AUTH === "true") return "dev-local-insecure-secret-key-000000";
@@ -97,100 +100,6 @@ function safeRegex(pattern: string): RegExp {
   }
 }
 
-function computeTtlSec(val: number, unit: TtlUnit): number {
-  const v = Math.max(1, Number(val || 1));
-  if (unit === "seconds") return v;
-  if (unit === "minutes") return v * 60;
-  if (unit === "hours") return v * 3600;
-  return v * 86400;
-}
-
-function normalizeUnit(raw: unknown): TtlUnit {
-  if (raw === "seconds" || raw === "minutes" || raw === "hours" || raw === "days") return raw;
-  return "hours";
-}
-
-function normalizeTemplate(raw: Partial<TokenTemplate> & Record<string, unknown>): TokenTemplate {
-  const ttlUnit = normalizeUnit(raw.ttl_unit);
-  const ttlValue = Math.max(1, Number(raw.ttl_value || 48));
-  let expiryMode: ExpiryMode = "proxy_lease";
-  if (raw.expiry_mode === "natural") {
-    expiryMode = "natural";
-  } else if (raw.expiry_mode === "auto_revoke") {
-    const sec = computeTtlSec(ttlValue, ttlUnit);
-    expiryMode = sec > MAX_AUTO_REVOKE_SEC ? "proxy_lease" : "auto_revoke";
-  } else if (raw.expiry_mode === "proxy_lease" || raw.expiry_mode === "auto_rotate") {
-    expiryMode = "proxy_lease";
-  }
-  const expiryTarget: ExpiryTarget = raw.expiry_target === "calendar" ? "calendar" : "duration";
-  return {
-    id: String(raw.id || crypto.randomUUID().slice(0, 12)),
-    name: String(raw.name || "").trim(),
-    app_id: String(raw.app_id || ""),
-    description: String(raw.description || ""),
-    naming_pattern: String(raw.naming_pattern || "{template}-{date}-{seq}"),
-    name_regex: String(raw.name_regex || ""),
-    expiry_mode: expiryMode,
-    expiry_target: expiryTarget,
-    ttl_value: ttlValue,
-    ttl_unit: ttlUnit,
-    expires_on: String(raw.expires_on || ""),
-    revoke_previous: raw.revoke_previous !== false,
-    repo_mode: raw.repo_mode === "manual" || raw.repo_mode === "regex" ? raw.repo_mode : "all",
-    repo_visibility: raw.repo_visibility === "private" || raw.repo_visibility === "public" ? raw.repo_visibility : "all",
-    repo_include_regex: String(raw.repo_include_regex || ""),
-    repo_exclude_regex: String(raw.repo_exclude_regex || ""),
-    exclude_archived: raw.exclude_archived !== false,
-    exclude_forks: Boolean(raw.exclude_forks),
-    repositories: Array.isArray(raw.repositories) ? raw.repositories.map(String) : [],
-    permissions: raw.permissions && typeof raw.permissions === "object" ? (raw.permissions as Record<string, PermissionLevel>) : {},
-  };
-}
-
-function normalizeToken(raw: Partial<IssuedTokenRecord> & Record<string, unknown>): IssuedTokenRecord {
-  const kind = raw.token_kind === "proxy" || String(raw.token || "").startsWith("ghts_") ? "proxy" : "native";
-  return {
-    id: String(raw.id || crypto.randomUUID().slice(0, 12)),
-    token_kind: kind,
-    template_id: String(raw.template_id || ""),
-    template_name: String(raw.template_name || ""),
-    batch_name: String(raw.batch_name || ""),
-    hostname: String(raw.hostname || "api.github.com"),
-    token: String(raw.token || ""),
-    issued_at: String(raw.issued_at || ""),
-    expires_at: String(raw.expires_at || ""),
-    auto_revoke_at: raw.auto_revoke_at ? String(raw.auto_revoke_at) : null,
-    upstream_token: raw.upstream_token ? String(raw.upstream_token) : undefined,
-    upstream_expires_at: raw.upstream_expires_at ? String(raw.upstream_expires_at) : undefined,
-    permissions: raw.permissions && typeof raw.permissions === "object" ? (raw.permissions as Record<string, string>) : {},
-    clamped_count: typeof raw.clamped_count === "number" ? raw.clamped_count : undefined,
-    repositories: Array.isArray(raw.repositories) ? raw.repositories.map(String) : [],
-    revoked: Boolean(raw.revoked),
-    trigger: String(raw.trigger || "manual"),
-  };
-}
-
-function normalizeJob(raw: Partial<AutomationJob> & Record<string, unknown>): AutomationJob {
-  const tt = raw.trigger_type === "daily" || raw.trigger_type === "weekly" || raw.trigger_type === "once" ? raw.trigger_type : "interval";
-  const unit = raw.interval_unit === "hours" || raw.interval_unit === "days" ? raw.interval_unit : "minutes";
-  return {
-    id: String(raw.id || crypto.randomUUID().slice(0, 12)),
-    name: String(raw.name || "").trim(),
-    template_id: String(raw.template_id || ""),
-    trigger_type: tt,
-    interval_value: Math.max(1, Number(raw.interval_value || 60)),
-    interval_unit: unit,
-    time_of_day: String(raw.time_of_day || "09:00"),
-    timezone_offset_min: Number.isFinite(Number(raw.timezone_offset_min)) ? Number(raw.timezone_offset_min) : 0,
-    run_date: String(raw.run_date || ""),
-    weekday: Number(raw.weekday || 0),
-    enabled: raw.enabled !== false,
-    notify: raw.notify !== false,
-    last_run_at: String(raw.last_run_at || ""),
-    next_run_at: String(raw.next_run_at || ""),
-  };
-}
-
 function toPublicToken(tok: IssuedTokenRecord): IssuedTokenRecord {
   const { upstream_token: _u, ...rest } = tok;
   return rest;
@@ -199,26 +108,6 @@ function toPublicToken(tok: IssuedTokenRecord): IssuedTokenRecord {
 function isTokenExpired(tok: IssuedTokenRecord, nowMs = Date.now()): boolean {
   const exp = new Date(tok.expires_at).getTime();
   return !Number.isFinite(exp) || nowMs >= exp;
-}
-
-async function loadStore(env: Env): Promise<StoreData> {
-  const raw = await env.GH_TOKEN_KV.get(STORE_KEY, "json");
-  const d = (raw as Partial<StoreData>) || {};
-  return {
-    apps: d.apps || [],
-    templates: (d.templates || []).map((t) => normalizeTemplate(t as unknown as Record<string, unknown>)),
-    automations: (d.automations || []).map((j) => normalizeJob(j as unknown as Record<string, unknown>)),
-    tokens: (d.tokens || []).map((tk) => normalizeToken(tk as unknown as Record<string, unknown>)),
-    logs: d.logs || [],
-    settings: { ...DEFAULT_SETTINGS, ...(d.settings || {}) },
-    seq: d.seq || {},
-  };
-}
-
-async function saveStore(env: Env, store: StoreData): Promise<void> {
-  store.logs = store.logs.slice(0, 200);
-  store.tokens = store.tokens.slice(0, 120);
-  await env.GH_TOKEN_KV.put(STORE_KEY, JSON.stringify(store));
 }
 
 function pushLog(store: StoreData, event: string, target: string, detail: string) {
@@ -261,21 +150,197 @@ function extractGhErrorMessage(status: number, bodyText: string): string {
   return `GitHub HTTP ${status}: ${bodyText.slice(0, 300)}`;
 }
 
-async function fetchUserRepos(oauthToken: string, apiVersion: string): Promise<RepoItem[]> {
-  const res = await ghFetch(
-    "https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member",
-    { headers: { Authorization: `Bearer ${oauthToken}` } },
-    apiVersion
-  );
-  if (!res.ok) throw new HttpError(res.status, extractGhErrorMessage(res.status, await res.text()));
-  const data = (await res.json()) as Array<Record<string, unknown>>;
-  return data.map((r) => ({
+function parseNextLink(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  const parts = linkHeader.split(",");
+  for (const part of parts) {
+    const m = part.match(/<([^>]+)>\s*;\s*rel="next"/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function toSlimRepo(r: Record<string, unknown>): RepoItem {
+  return {
     name: String(r.name || ""),
     full_name: String(r.full_name || r.name || ""),
     private: Boolean(r.private),
     archived: Boolean(r.archived),
     fork: Boolean(r.fork),
-  }));
+  };
+}
+
+async function decryptAppPem(app: AppConfig, env: WorkerEnv, tenantId: string): Promise<string> {
+  if (!app.pem_encrypted) throw new HttpError(400, "GitHub App is missing PEM key");
+  const encKey = getSecret(env, "ENCRYPTION_KEY");
+  return decryptTenantSecret(app.pem_encrypted, encKey, tenantId, `pem:${app.id}`);
+}
+
+async function getInstallationMetadataToken(
+  env: WorkerEnv,
+  store: StoreData,
+  tenantId: string,
+  app: AppConfig,
+  apiVersion: string
+): Promise<string> {
+  if (!app.installation_id) throw new HttpError(400, "GitHub App is missing installation_id");
+  const cacheKey = `${tenantId}:${app.id}:${app.installation_id}`;
+  const cached = installMetaTokenCache.get(cacheKey);
+  if (cached && cached.expMs - Date.now() > 5 * 60_000) {
+    return cached.token;
+  }
+
+  const pem = await decryptAppPem(app, env, tenantId);
+  const jwtDur = store.settings.jwt_duration_min || 5;
+  const appJwt = await signGitHubAppJwt(app.client_id, pem, jwtDur);
+
+  // Request a minimal metadata:read installation token (fast, least-privilege, never expires with user OAuth)
+  let res = await ghFetch(
+    `${apiBase(app.hostname)}/app/installations/${app.installation_id}/access_tokens`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${appJwt}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ permissions: { metadata: "read" } }),
+    },
+    apiVersion
+  );
+  // Fallback: if GitHub rejects explicit metadata-only scope, mint default installation token
+  if (!res.ok && (res.status === 422 || res.status === 403)) {
+    res = await ghFetch(
+      `${apiBase(app.hostname)}/app/installations/${app.installation_id}/access_tokens`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${appJwt}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      },
+      apiVersion
+    );
+  }
+  if (!res.ok) {
+    throw new HttpError(res.status, extractGhErrorMessage(res.status, await res.text()));
+  }
+  const data = (await res.json()) as { token: string; expires_at: string };
+  const expMs = new Date(data.expires_at).getTime();
+  installMetaTokenCache.set(cacheKey, {
+    token: data.token,
+    expMs: Number.isFinite(expMs) ? expMs : Date.now() + 50 * 60_000,
+  });
+  return data.token;
+}
+
+async function fetchInstallationRepos(
+  env: WorkerEnv,
+  store: StoreData,
+  tenantId: string,
+  app: AppConfig,
+  apiVersion: string,
+  bypassCache = false
+): Promise<RepoItem[]> {
+  const cacheKey = `${tenantId}:${app.id}`;
+  const cached = repoListCache.get(cacheKey);
+  if (!bypassCache && cached && Date.now() - cached.ts < 60_000) {
+    return cached.items;
+  }
+
+  const tok = await getInstallationMetadataToken(env, store, tenantId, app, apiVersion);
+  const base = apiBase(app.hostname);
+  const seen = new Map<string, RepoItem>();
+
+  const fetchPages = async (perPage: number) => {
+    let nextUrl: string | null = `${base}/installation/repositories?per_page=${perPage}&page=1`;
+    let pages = 0;
+    while (nextUrl && pages < 12) {
+      pages++;
+      const res = await ghFetch(nextUrl, { headers: { Authorization: `Bearer ${tok}` } }, apiVersion);
+      if (!res.ok) {
+        if (res.status === 401) {
+          installMetaTokenCache.delete(`${tenantId}:${app.id}:${app.installation_id}`);
+        }
+        throw new HttpError(res.status, extractGhErrorMessage(res.status, await res.text()));
+      }
+      const data = (await res.json()) as { repositories?: Array<Record<string, unknown>> };
+      const list = Array.isArray(data.repositories) ? data.repositories : [];
+      for (const r of list) {
+        const slim = toSlimRepo(r);
+        if (slim.full_name) seen.set(slim.full_name, slim);
+      }
+      nextUrl = parseNextLink(res.headers.get("link"));
+      if (list.length < perPage) break;
+    }
+  };
+
+  try {
+    await fetchPages(100);
+  } catch (e) {
+    // Retry once with smaller page size if upstream chunked transfer hiccupped
+    if (!(e instanceof HttpError)) {
+      seen.clear();
+      await fetchPages(50);
+    } else {
+      throw e;
+    }
+  }
+
+  const items = Array.from(seen.values()).sort((a, b) => a.full_name.localeCompare(b.full_name));
+  repoListCache.set(cacheKey, { ts: Date.now(), items });
+  return items;
+}
+
+async function fetchUserRepos(oauthToken: string, apiVersion: string): Promise<RepoItem[]> {
+  const seen = new Map<string, RepoItem>();
+  let nextUrl: string | null =
+    "https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member&page=1";
+  let pages = 0;
+  while (nextUrl && pages < 6) {
+    pages++;
+    const res = await ghFetch(nextUrl, { headers: { Authorization: `Bearer ${oauthToken}` } }, apiVersion);
+    if (!res.ok) throw new HttpError(res.status, extractGhErrorMessage(res.status, await res.text()));
+    const data = (await res.json()) as Array<Record<string, unknown>>;
+    for (const r of data) {
+      const slim = toSlimRepo(r);
+      if (slim.full_name) seen.set(slim.full_name, slim);
+    }
+    nextUrl = parseNextLink(res.headers.get("link"));
+    if (data.length < 100) break;
+  }
+  return Array.from(seen.values()).sort((a, b) => a.full_name.localeCompare(b.full_name));
+}
+
+async function resolveReposForContext(
+  env: WorkerEnv,
+  store: StoreData,
+  tenantId: string,
+  appId: string | undefined,
+  oauthToken: string | undefined,
+  bypassCache = false
+): Promise<{ items: RepoItem[]; source: "installation" | "oauth" }> {
+  const apiVer = store.settings.api_version || env.GITHUB_API_VERSION || "2026-03-10";
+  const targetApp = appId
+    ? store.apps.find((a) => a.id === appId)
+    : store.apps.find((a) => a.pem_encrypted && a.installation_id);
+
+  let installErr: Error | null = null;
+  if (targetApp && targetApp.pem_encrypted && targetApp.installation_id) {
+    try {
+      const items = await fetchInstallationRepos(env, store, tenantId, targetApp, apiVer, bypassCache);
+      return { items, source: "installation" };
+    } catch (e) {
+      installErr = e instanceof Error ? e : new Error(String(e));
+    }
+  }
+
+  if (oauthToken) {
+    try {
+      const items = await fetchUserRepos(oauthToken, apiVer);
+      return { items, source: "oauth" };
+    } catch (e) {
+      if (installErr) throw installErr;
+      throw e;
+    }
+  }
+
+  if (installErr) throw installErr;
+  return { items: [], source: "installation" };
 }
 
 async function fetchInstallationPermissions(
@@ -383,7 +448,7 @@ function computeTargetExpiry(tpl: TokenTemplate, nowMs = Date.now()): { expiresA
   return { expiresAtIso: new Date(nowMs + durationSec * 1000).toISOString(), durationSec };
 }
 
-function computeNextRunIso(job: AutomationJob, from: Date): string {
+function computeNextRunIso(job: ReturnType<typeof normalizeJob>, from: Date): string {
   if (job.trigger_type === "interval") {
     const v = Math.max(1, Number(job.interval_value || 60));
     const ms = job.interval_unit === "days" ? v * 86400000 : job.interval_unit === "hours" ? v * 3600000 : v * 60000;
@@ -400,7 +465,6 @@ function computeNextRunIso(job: AutomationJob, from: Date): string {
     }
   }
 
-  // Shift into user's local clock by subtracting timezoneOffset (JS getTimezoneOffset: UTC - local)
   const localNowMs = from.getTime() - offsetMin * 60000;
   const localCand = new Date(localNowMs);
   localCand.setUTCHours(hh, mm, 0, 0);
@@ -451,7 +515,7 @@ async function revokeTokenUpstream(token: string, hostname: string, apiVersion: 
   }
 }
 
-async function notifyWebhook(settings: GlobalSettings, payload: Record<string, unknown>) {
+async function notifyWebhook(settings: StoreData["settings"], payload: Record<string, unknown>) {
   if (!settings.webhook_enabled || !settings.webhook_url) return;
   try {
     await fetch(settings.webhook_url, {
@@ -465,8 +529,9 @@ async function notifyWebhook(settings: GlobalSettings, payload: Record<string, u
 }
 
 async function mintUpstreamGithubToken(
-  env: Env,
+  env: WorkerEnv,
   store: StoreData,
+  tenantId: string,
   app: AppConfig,
   repos: string[],
   requestedPerms: Record<string, PermissionLevel>
@@ -480,8 +545,7 @@ async function mintUpstreamGithubToken(
   if (!app.pem_encrypted) throw new HttpError(400, "GitHub App is missing PEM key");
   if (!app.installation_id) throw new HttpError(400, "GitHub App is missing installation_id");
 
-  const encKey = getSecret(env, "ENCRYPTION_KEY");
-  const pem = await decryptSecret(app.pem_encrypted, encKey);
+  const pem = await decryptAppPem(app, env, tenantId);
   const apiVer = store.settings.api_version || env.GITHUB_API_VERSION || "2026-03-10";
   const jwtDur = store.settings.jwt_duration_min || 5;
 
@@ -528,16 +592,50 @@ async function mintUpstreamGithubToken(
   };
 }
 
+function getDailyIssues(store: StoreData): number {
+  const today = todayUtcDate();
+  if (store.daily_issue_date !== today) {
+    store.daily_issue_date = today;
+    store.daily_issues = 0;
+  }
+  return store.daily_issues || 0;
+}
+
+function buildQuotaUsage(store: StoreData, policy: AdminPolicy): QuotaUsage {
+  const activeTokens = store.tokens.filter((t) => !t.revoked && !isTokenExpired(t)).length;
+  return {
+    apps: store.apps.length,
+    max_apps: policy.max_apps_per_user,
+    templates: store.templates.length,
+    max_templates: policy.max_templates_per_user,
+    tokens: activeTokens,
+    max_tokens: policy.max_tokens_per_user,
+    daily_issues: getDailyIssues(store),
+    daily_issue_limit: policy.daily_issue_limit,
+    rate_limit_rpm: policy.rate_limit_rpm,
+    max_concurrency: policy.max_concurrency_per_user,
+  };
+}
+
 async function ensureFreshUpstreamForProxy(
-  env: Env,
+  env: WorkerEnv,
   store: StoreData,
+  tenantId: string,
   rec: IssuedTokenRecord,
-  minRemainingMs: number
+  minRemainingMs: number,
+  isLegacyStore: boolean
 ): Promise<{ token: string; expires_at: string }> {
   const nowMs = Date.now();
+  const memKey = `${tenantId}:${rec.id}`;
+  const memCached = upstreamProxyCache.get(memKey);
+  if (memCached && memCached.expMs - nowMs >= minRemainingMs) {
+    return { token: memCached.token, expires_at: memCached.expires_at };
+  }
+
   if (rec.upstream_token && rec.upstream_expires_at) {
     const upExp = new Date(rec.upstream_expires_at).getTime();
     if (Number.isFinite(upExp) && upExp - nowMs >= minRemainingMs) {
+      upstreamProxyCache.set(memKey, { token: rec.upstream_token, expires_at: rec.upstream_expires_at, expMs: upExp });
       return { token: rec.upstream_token, expires_at: rec.upstream_expires_at };
     }
   }
@@ -553,21 +651,43 @@ async function ensureFreshUpstreamForProxy(
     if (v === "read" || v === "write" || v === "admin") permsReq[k] = v;
   }
 
-  const minted = await mintUpstreamGithubToken(env, store, app, rec.repositories || [], permsReq);
+  const minted = await mintUpstreamGithubToken(env, store, tenantId, app, rec.repositories || [], permsReq);
   rec.upstream_token = minted.token;
   rec.upstream_expires_at = minted.expires_at;
+  const mintedExpMs = new Date(minted.expires_at).getTime();
+  upstreamProxyCache.set(memKey, {
+    token: minted.token,
+    expires_at: minted.expires_at,
+    expMs: Number.isFinite(mintedExpMs) ? mintedExpMs : nowMs + 50 * 60_000,
+  });
   pushLog(store, "proxy_refresh", rec.batch_name, `upstream_exp=${minted.expires_at}`);
-  await saveStore(env, store);
+  if (isLegacyStore) {
+    await saveLegacyStoreRaw(env, store);
+  } else {
+    await saveTenantStore(env, tenantId, store, getSecret(env, "ENCRYPTION_KEY"));
+  }
   return { token: minted.token, expires_at: minted.expires_at };
 }
 
 async function issueFromTemplate(
-  env: Env,
+  env: WorkerEnv,
   store: StoreData,
+  tenantId: string,
+  policy: AdminPolicy,
+  isAdmin: boolean,
   tplId: string,
   trigger: string,
   oauthToken?: string
 ): Promise<IssuedTokenRecord> {
+  const dailyUsed = getDailyIssues(store);
+  if (!isAdmin && dailyUsed >= policy.daily_issue_limit) {
+    throw new HttpError(429, `Daily token issuance quota exceeded (${policy.daily_issue_limit}/day)`);
+  }
+  const activeTokens = store.tokens.filter((t) => !t.revoked && !isTokenExpired(t)).length;
+  if (!isAdmin && activeTokens >= policy.max_tokens_per_user) {
+    throw new HttpError(429, `Active token limit reached (${policy.max_tokens_per_user}); revoke or prune old tokens first`);
+  }
+
   const tpl = store.templates.find((t) => t.id === tplId);
   if (!tpl) throw new HttpError(404, `Template not found: ${tplId}`);
   const app = store.apps.find((a) => a.id === tpl.app_id);
@@ -576,13 +696,11 @@ async function issueFromTemplate(
 
   const apiVer = store.settings.api_version || env.GITHUB_API_VERSION || "2026-03-10";
 
-  // Validate expiry before calling GitHub
   let targetExpiry: { expiresAtIso: string; durationSec: number } | null = null;
   if (tpl.expiry_mode === "proxy_lease" || tpl.expiry_mode === "auto_revoke") {
     targetExpiry = computeTargetExpiry(tpl);
   }
 
-  // Batch naming and regex check
   store.seq[tpl.id] = (store.seq[tpl.id] || 0) + 1;
   const now = new Date();
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, "");
@@ -597,27 +715,22 @@ async function issueFromTemplate(
     throw new HttpError(400, `Batch name '${batchName}' does not match ${tpl.name_regex}`);
   }
 
-  // Target repositories
+  // Target repositories: regex mode uses GitHub App installation repos directly (works even in Cron!)
   let repos: string[] = [];
   if (tpl.repo_mode === "manual") {
     repos = (tpl.repositories || []).map((r) => r.trim().split("/").pop() || "").filter(Boolean);
   } else if (tpl.repo_mode === "regex") {
-    if (!oauthToken) {
-      repos = (tpl.repositories || []).map((r) => r.trim().split("/").pop() || "").filter(Boolean);
-    } else {
-      const all = await fetchUserRepos(oauthToken, apiVer);
-      repos = filterReposByRegex(all, {
-        include_regex: tpl.repo_include_regex,
-        exclude_regex: tpl.repo_exclude_regex,
-        visibility: tpl.repo_visibility,
-        exclude_archived: tpl.exclude_archived,
-        exclude_forks: tpl.exclude_forks,
-      });
-    }
+    const { items: all } = await resolveReposForContext(env, store, tenantId, app.id, oauthToken);
+    repos = filterReposByRegex(all, {
+      include_regex: tpl.repo_include_regex,
+      exclude_regex: tpl.repo_exclude_regex,
+      visibility: tpl.repo_visibility,
+      exclude_archived: tpl.exclude_archived,
+      exclude_forks: tpl.exclude_forks,
+    });
     if (!repos.length) throw new HttpError(400, "No repositories matched regex filter");
   }
 
-  // Revoke previous active tokens of same template
   if (tpl.revoke_previous) {
     for (const prev of store.tokens.filter((x) => x.template_id === tpl.id && !x.revoked)) {
       try {
@@ -625,6 +738,8 @@ async function issueFromTemplate(
           if (prev.upstream_token) {
             await revokeTokenUpstream(prev.upstream_token, prev.hostname, apiVer);
           }
+          await removeProxyTokenIndex(env, prev.token);
+          upstreamProxyCache.delete(`${tenantId}:${prev.id}`);
           prev.revoked = true;
           pushLog(store, "auto_revoke_prev", prev.batch_name, "proxy lease revoked");
         } else {
@@ -639,8 +754,7 @@ async function issueFromTemplate(
     }
   }
 
-  // Mint initial upstream native ghs_ token (validates permissions & repos immediately)
-  const minted = await mintUpstreamGithubToken(env, store, app, repos, tpl.permissions || {});
+  const minted = await mintUpstreamGithubToken(env, store, tenantId, app, repos, tpl.permissions || {});
 
   let rec: IssuedTokenRecord;
   if (tpl.expiry_mode === "proxy_lease" && targetExpiry) {
@@ -663,6 +777,7 @@ async function issueFromTemplate(
       revoked: false,
       trigger,
     };
+    await indexProxyToken(env, rec.token, tenantId, rec.id, rec.expires_at);
   } else {
     const autoRevokeAt = tpl.expiry_mode === "auto_revoke" && targetExpiry ? targetExpiry.expiresAtIso : null;
     rec = {
@@ -685,6 +800,7 @@ async function issueFromTemplate(
   }
 
   store.tokens.unshift(rec);
+  store.daily_issues = dailyUsed + 1;
   pushLog(
     store,
     rec.token_kind === "proxy" ? "proxy_issue" : "issue",
@@ -702,7 +818,7 @@ async function issueFromTemplate(
   return rec;
 }
 
-type AppBindings = { Bindings: Env; Variables: { session: SessionData | null } };
+type AppBindings = { Bindings: WorkerEnv; Variables: { session: SessionData | null } };
 const app = new Hono<AppBindings>();
 type AppContext = Context<AppBindings>;
 
@@ -715,7 +831,7 @@ app.onError((err, c) => {
   return c.text(message, status);
 });
 
-// ==================== PROXY LEASE ENDPOINTS (NO OAUTH COOKIE REQUIRED) ====================
+// ==================== PROXY LEASE ENDPOINTS (O(1) MULTI-TENANT, ZERO BOTTLENECK) ====================
 
 function extractBearerToken(req: Request): string {
   const auth = req.headers.get("Authorization") || "";
@@ -725,26 +841,41 @@ function extractBearerToken(req: Request): string {
   return alt ? alt.trim() : "";
 }
 
-async function resolveValidProxyLease(env: Env, req: Request): Promise<{ store: StoreData; rec: IssuedTokenRecord }> {
+async function resolveValidProxyLease(
+  env: WorkerEnv,
+  req: Request
+): Promise<{ tenantId: string; store: StoreData; rec: IssuedTokenRecord; isLegacy: boolean }> {
   const presented = extractBearerToken(req);
   if (!presented || !presented.startsWith("ghts_")) {
     throw new HttpError(401, "Missing or invalid Studio Proxy Token");
   }
-  const store = await loadStore(env);
-  const rec = store.tokens.find((t) => t.token_kind === "proxy" && t.token === presented);
-  if (!rec) {
-    throw new HttpError(401, "Studio Proxy Token not found");
+
+  // 1. O(1) multi-tenant index lookup
+  const idx = await lookupProxyTokenIndex(env, presented);
+  if (idx) {
+    const store = await loadTenantStore(env, idx.tenant_id, getSecret(env, "ENCRYPTION_KEY"), false);
+    const rec = store.tokens.find((t) => t.id === idx.token_id && t.token_kind === "proxy" && t.token === presented);
+    if (!rec) throw new HttpError(401, "Studio Proxy Token not found");
+    if (rec.revoked) throw new HttpError(401, "Studio Proxy Token has been revoked");
+    if (isTokenExpired(rec)) throw new HttpError(401, `Studio Proxy Token expired at ${rec.expires_at}`);
+    return { tenantId: idx.tenant_id, store, rec, isLegacy: false };
   }
-  if (rec.revoked) {
-    throw new HttpError(401, "Studio Proxy Token has been revoked");
+
+  // 2. Seamless fallback for legacy single-tenant tokens before owner first re-login
+  const legacy = await loadLegacyStoreRaw(env);
+  if (legacy) {
+    const rec = legacy.tokens.find((t) => t.token_kind === "proxy" && t.token === presented);
+    if (rec) {
+      if (rec.revoked) throw new HttpError(401, "Studio Proxy Token has been revoked");
+      if (isTokenExpired(rec)) throw new HttpError(401, `Studio Proxy Token expired at ${rec.expires_at}`);
+      return { tenantId: "legacy", store: legacy, rec, isLegacy: true };
+    }
   }
-  if (isTokenExpired(rec)) {
-    throw new HttpError(401, `Studio Proxy Token expired at ${rec.expires_at}`);
-  }
-  return { store, rec };
+
+  throw new HttpError(401, "Studio Proxy Token not found");
 }
 
-app.options("/proxy/*", (c) => {
+app.options("/proxy/*", () => {
   return new Response(null, {
     status: 204,
     headers: {
@@ -756,64 +887,106 @@ app.options("/proxy/*", (c) => {
 });
 
 app.get("/proxy/token", async (c) => {
-  const { store, rec } = await resolveValidProxyLease(c.env, c.req.raw);
-  const fresh = await ensureFreshUpstreamForProxy(c.env, store, rec, 10 * 60000);
-  c.header("Cache-Control", "no-store");
-  return c.json({
-    token: fresh.token,
-    expires_at: fresh.expires_at,
-    lease_expires_at: rec.expires_at,
-    batch_name: rec.batch_name,
-    repositories: rec.repositories,
-    permissions: rec.permissions,
-  });
+  const policy = await loadAdminPolicy(c.env);
+  const { tenantId, store, rec, isLegacy } = await resolveValidProxyLease(c.env, c.req.raw);
+  const guard = await acquireGuardSlot(c.env, `proxy:${tenantId}`, policy.rate_limit_rpm * 2, policy.max_concurrency_per_user * 2);
+  if (!guard.ok) {
+    const blocked = guard as { ok: false; retryAfter: number; reason: string };
+    c.header("Retry-After", String(blocked.retryAfter));
+    return c.json({ error: blocked.reason }, 429);
+  }
+  try {
+    const fresh = await ensureFreshUpstreamForProxy(c.env, store, tenantId, rec, 10 * 60_000, isLegacy);
+    c.header("Cache-Control", "no-store");
+    if (c.req.query("compact") === "1") {
+      return c.json({
+        token: fresh.token,
+        expires_at: fresh.expires_at,
+        lease_expires_at: rec.expires_at,
+      });
+    }
+    return c.json({
+      token: fresh.token,
+      expires_at: fresh.expires_at,
+      lease_expires_at: rec.expires_at,
+      batch_name: rec.batch_name,
+      repositories: rec.repositories,
+      permissions: rec.permissions,
+    });
+  } finally {
+    guard.release();
+  }
 });
 
 app.all("/proxy/api/*", async (c) => {
-  const { store, rec } = await resolveValidProxyLease(c.env, c.req.raw);
-  const fresh = await ensureFreshUpstreamForProxy(c.env, store, rec, 5 * 60000);
-  const reqUrl = new URL(c.req.url);
-  const subPath = reqUrl.pathname.replace(/^\/proxy\/api/, "") || "/";
-  const targetUrl = `${apiBase(rec.hostname)}${subPath}${reqUrl.search}`;
-
-  const fwdHeaders = new Headers();
-  const passthrough = [
-    "accept",
-    "content-type",
-    "if-none-match",
-    "if-modified-since",
-    "x-github-api-version",
-  ];
-  for (const h of passthrough) {
-    const v = c.req.header(h);
-    if (v) fwdHeaders.set(h, v);
+  const policy = await loadAdminPolicy(c.env);
+  const { tenantId, store, rec, isLegacy } = await resolveValidProxyLease(c.env, c.req.raw);
+  const guard = await acquireGuardSlot(c.env, `proxy:${tenantId}`, policy.rate_limit_rpm * 2, policy.max_concurrency_per_user * 2);
+  if (!guard.ok) {
+    const blocked = guard as { ok: false; retryAfter: number; reason: string };
+    c.header("Retry-After", String(blocked.retryAfter));
+    return c.json({ error: blocked.reason }, 429);
   }
-  if (!fwdHeaders.has("accept")) fwdHeaders.set("Accept", "application/vnd.github+json");
-  if (!fwdHeaders.has("x-github-api-version")) {
-    fwdHeaders.set("X-GitHub-Api-Version", store.settings.api_version || "2026-03-10");
+  try {
+    const fresh = await ensureFreshUpstreamForProxy(c.env, store, tenantId, rec, 5 * 60_000, isLegacy);
+    const reqUrl = new URL(c.req.url);
+    const subPath = reqUrl.pathname.replace(/^\/proxy\/api/, "") || "/";
+    const targetUrl = `${apiBase(rec.hostname)}${subPath}${reqUrl.search}`;
+
+    const fwdHeaders = new Headers();
+    const passthrough = [
+      "accept",
+      "content-type",
+      "if-none-match",
+      "if-modified-since",
+      "x-github-api-version",
+    ];
+    for (const h of passthrough) {
+      const v = c.req.header(h);
+      if (v) fwdHeaders.set(h, v);
+    }
+    if (!fwdHeaders.has("accept")) fwdHeaders.set("Accept", "application/vnd.github+json");
+    if (!fwdHeaders.has("x-github-api-version")) {
+      fwdHeaders.set("X-GitHub-Api-Version", store.settings.api_version || "2026-03-10");
+    }
+    fwdHeaders.set("User-Agent", "gh-token-studio-proxy");
+    fwdHeaders.set("Authorization", `Bearer ${fresh.token}`);
+
+    const method = c.req.method.toUpperCase();
+    const hasBody = method !== "GET" && method !== "HEAD";
+    const upstreamRes = await fetch(targetUrl, {
+      method,
+      headers: fwdHeaders,
+      body: hasBody ? c.req.raw.body : undefined,
+    });
+
+    const respHeaders = new Headers(upstreamRes.headers);
+    respHeaders.set("X-Studio-Lease-Expires-At", rec.expires_at);
+    respHeaders.set("Cache-Control", "no-store");
+    return new Response(upstreamRes.body, {
+      status: upstreamRes.status,
+      statusText: upstreamRes.statusText,
+      headers: respHeaders,
+    });
+  } finally {
+    guard.release();
   }
-  fwdHeaders.set("User-Agent", "gh-token-studio-proxy");
-  fwdHeaders.set("Authorization", `Bearer ${fresh.token}`);
-
-  const method = c.req.method.toUpperCase();
-  const hasBody = method !== "GET" && method !== "HEAD";
-  const upstreamRes = await fetch(targetUrl, {
-    method,
-    headers: fwdHeaders,
-    body: hasBody ? c.req.raw.body : undefined,
-  });
-
-  const respHeaders = new Headers(upstreamRes.headers);
-  respHeaders.set("X-Studio-Lease-Expires-At", rec.expires_at);
-  respHeaders.set("Cache-Control", "no-store");
-  return new Response(upstreamRes.body, {
-    status: upstreamRes.status,
-    statusText: upstreamRes.statusText,
-    headers: respHeaders,
-  });
 });
 
-// ==================== OAUTH & SESSION ====================
+// ==================== OAUTH & MULTI-TENANT SESSION ====================
+
+async function setSessionCookie(c: AppContext, sess: SessionData, ttlSec: number) {
+  const origin = new URL(c.req.url).origin;
+  const sessSecret = getSecret(c.env, "SESSION_SECRET");
+  const token = await signSession(sess as unknown as Record<string, unknown>, sessSecret);
+  setCookie(c, "gh_studio_session", token, {
+    httpOnly: true,
+    secure: origin.startsWith("https"),
+    sameSite: "Lax",
+    path: "/",
+    maxAge: ttlSec,
+  });
+}
 
 async function handleOAuthCallback(c: AppContext) {
   const url = new URL(c.req.url);
@@ -850,33 +1023,52 @@ async function handleOAuthCallback(c: AppContext) {
 
   const userRes = await ghFetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${tokenJson.access_token}` } }, "2026-03-10");
   if (!userRes.ok) return c.text("Failed to fetch GitHub user", 401);
-  const u = (await userRes.json()) as UserInfo;
+  const rawUser = (await userRes.json()) as { id?: number | string; login: string; avatar_url: string; name?: string };
+  const tenantId = rawUser.id ? String(rawUser.id) : rawUser.login.toLowerCase();
+  const loginLower = rawUser.login.toLowerCase();
 
-  const allowed = (c.env.ALLOWED_GITHUB_USERS || "")
-    .split(",")
-    .map((x) => x.trim().toLowerCase())
-    .filter(Boolean);
-  if (allowed.length && !allowed.includes(u.login.toLowerCase())) {
-    return c.text(`403 Forbidden: ${u.login}`, 403);
+  const policy = await loadAdminPolicy(c.env);
+  const admin = isAdminLogin(c.env, rawUser.login);
+
+  if (!admin && policy.banned_users.includes(loginLower)) {
+    return c.text(`403 Forbidden: Account '${rawUser.login}' is disabled by administrator`, 403);
+  }
+  if (!admin && policy.access_mode === "allowlist") {
+    const allowedSet = new Set([...policy.allowed_users, ...getAdminLogins(c.env)]);
+    if (!allowedSet.has(loginLower)) {
+      return c.text(`403 Forbidden: '${rawUser.login}' is not on the allowlist`, 403);
+    }
   }
 
-  const encKey = getSecret(c.env, "ENCRYPTION_KEY");
-  const sessSecret = getSecret(c.env, "SESSION_SECRET");
-  const sessionToken = await signSession(
-    {
-      user: { login: u.login, avatar_url: u.avatar_url, name: u.name || u.login },
-      gh_token_enc: await encryptSecret(tokenJson.access_token, encKey),
-      exp: Date.now() + 7 * 86400000,
-    },
-    sessSecret
-  );
-  setCookie(c, "gh_studio_session", sessionToken, {
-    httpOnly: true,
-    secure: origin.startsWith("https"),
-    sameSite: "Lax",
-    path: "/",
-    maxAge: 7 * 86400,
+  // Enforce max_users cap for brand-new non-admin users (protects Serverless Free Tier)
+  const reg = await loadTenantRegistry(c.env);
+  if (!admin && !reg[tenantId] && Object.keys(reg).length >= policy.max_users) {
+    return c.text(`403 Service capacity reached (max ${policy.max_users} users)`, 403);
+  }
+
+  await touchTenantRegistry(c.env, tenantId, {
+    login: rawUser.login,
+    name: rawUser.name || rawUser.login,
+    avatar_url: rawUser.avatar_url || "",
   });
+
+  const encKey = getSecret(c.env, "ENCRYPTION_KEY");
+  const ttlSec = Math.max(3600, policy.session_ttl_hours * 3600);
+  const nowMs = Date.now();
+  const sess: SessionData = {
+    tenant_id: tenantId,
+    user: {
+      id: tenantId,
+      login: rawUser.login,
+      avatar_url: rawUser.avatar_url,
+      name: rawUser.name || rawUser.login,
+      is_admin: admin,
+    },
+    gh_token_enc: await encryptSecret(tokenJson.access_token, encKey),
+    iat: nowMs,
+    exp: nowMs + ttlSec * 1000,
+  };
+  await setSessionCookie(c, sess, ttlSec);
   c.header("Cache-Control", "no-store");
   return c.redirect("/");
 }
@@ -885,9 +1077,18 @@ app.use("*", async (c, next) => {
   if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/auth/")) {
     c.header("Cache-Control", "no-store");
   }
+  if (c.env.CF_ACCESS_REQUIRED === "true" && !c.req.path.startsWith("/proxy/")) {
+    const cfEmail = c.req.header("Cf-Access-Authenticated-User-Email");
+    if (!cfEmail) {
+      return c.json({ error: "Cloudflare Access authentication required" }, 403);
+    }
+  }
   if (c.env.DEV_BYPASS_AUTH === "true") {
+    const login = (c.env.ADMIN_GITHUB_USERS || c.env.ALLOWED_GITHUB_USERS || "jiozhaoyue").split(",")[0].trim();
     c.set("session", {
-      user: { login: (c.env.ALLOWED_GITHUB_USERS || "jiozhaoyue").split(",")[0].trim(), avatar_url: "", name: "Local Dev" },
+      tenant_id: `dev_${login.toLowerCase()}`,
+      user: { id: `dev_${login.toLowerCase()}`, login, avatar_url: "", name: "Local Dev", is_admin: true },
+      iat: Date.now(),
       exp: Date.now() + 86400000,
     });
     return next();
@@ -896,7 +1097,23 @@ app.use("*", async (c, next) => {
   if (cookie && c.env.SESSION_SECRET) {
     try {
       const sess = await verifySession<SessionData>(cookie, c.env.SESSION_SECRET);
-      c.set("session", sess);
+      if (sess && sess.user?.login) {
+        // Backfill tenant_id / is_admin for sessions issued before multi-tenant upgrade
+        if (!sess.tenant_id) sess.tenant_id = sess.user.id || sess.user.login.toLowerCase();
+        sess.user.is_admin = isAdminLogin(c.env, sess.user.login);
+        c.set("session", sess);
+
+        // Sliding session refresh: if >50% of TTL has elapsed, silently extend cookie
+        const policy = await loadAdminPolicy(c.env);
+        const ttlMs = Math.max(3600_000, policy.session_ttl_hours * 3600_000);
+        if (sess.exp - Date.now() < ttlMs * 0.5) {
+          sess.iat = Date.now();
+          sess.exp = Date.now() + ttlMs;
+          await setSessionCookie(c, sess, Math.floor(ttlMs / 1000));
+        }
+      } else {
+        c.set("session", null);
+      }
     } catch {
       c.set("session", null);
     }
@@ -919,7 +1136,7 @@ app.get("/auth/login", async (c) => {
   const redirect = new URL("https://github.com/login/oauth/authorize");
   redirect.searchParams.set("client_id", c.env.GITHUB_OAUTH_CLIENT_ID);
   redirect.searchParams.set("redirect_uri", `${origin}/auth/callback`);
-  redirect.searchParams.set("scope", "read:user repo");
+  redirect.searchParams.set("scope", "read:user");
   redirect.searchParams.set("state", state);
   return c.redirect(redirect.toString());
 });
@@ -932,28 +1149,84 @@ app.post("/auth/logout", (c) => {
   return c.json({ ok: true });
 });
 
-app.get("/api/me", (c) => {
+app.get("/api/me", async (c) => {
   const sess = c.get("session");
   if (!sess) return c.json({ authenticated: false }, 401);
-  return c.json({ authenticated: true, user: sess.user });
+  const policy = await loadAdminPolicy(c.env);
+  return c.json({
+    authenticated: true,
+    user: sess.user,
+    session_expires_at: new Date(sess.exp).toISOString(),
+    access_mode: policy.access_mode,
+  });
 });
 
+// Enforce auth, ban check, and per-tenant rate/concurrency guard on all /api/*
 app.use("/api/*", async (c, next) => {
   if (c.req.path === "/api/me") return next();
-  if (!c.get("session")) return c.json({ error: "Unauthorized" }, 401);
-  return next();
+  const sess = c.get("session");
+  if (!sess) return c.json({ error: "Unauthorized" }, 401);
+
+  const policy = await loadAdminPolicy(c.env);
+  if (!sess.user.is_admin && policy.banned_users.includes(sess.user.login.toLowerCase())) {
+    deleteCookie(c, "gh_studio_session", { path: "/" });
+    return c.json({ error: "Account disabled by administrator" }, 403);
+  }
+
+  const guard = await acquireGuardSlot(
+    c.env,
+    `api:${sess.tenant_id}`,
+    policy.rate_limit_rpm,
+    policy.max_concurrency_per_user
+  );
+  if (!guard.ok) {
+    const blocked = guard as { ok: false; retryAfter: number; reason: string };
+    c.header("Retry-After", String(blocked.retryAfter));
+    return c.json({ error: blocked.reason }, 429);
+  }
+  try {
+    return await next();
+  } finally {
+    guard.release();
+  }
 });
 
-async function getOAuthToken(c: { env: Env; get: (k: "session") => SessionData | null }): Promise<string | undefined> {
+function requireSession(c: AppContext): SessionData {
+  const sess = c.get("session");
+  if (!sess) throw new HttpError(401, "Unauthorized");
+  return sess;
+}
+
+async function getOAuthToken(c: AppContext): Promise<string | undefined> {
   const sess = c.get("session");
   if (!sess?.gh_token_enc) return undefined;
   return decryptSecret(sess.gh_token_enc, getSecret(c.env, "ENCRYPTION_KEY"));
 }
 
+async function loadCurrentStore(c: AppContext): Promise<{ sess: SessionData; store: StoreData; policy: AdminPolicy }> {
+  const sess = requireSession(c);
+  const policy = await loadAdminPolicy(c.env);
+  const store = await loadTenantStore(
+    c.env,
+    sess.tenant_id,
+    getSecret(c.env, "ENCRYPTION_KEY"),
+    Boolean(sess.user.is_admin)
+  );
+  return { sess, store, policy };
+}
+
+async function saveCurrentStore(c: AppContext, sess: SessionData, store: StoreData): Promise<void> {
+  await saveTenantStore(c.env, sess.tenant_id, store, getSecret(c.env, "ENCRYPTION_KEY"));
+}
+
+// ==================== TENANT STATE & REPOS ====================
+
 app.get("/api/state", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
   return c.json({
-    user: c.get("session")?.user,
+    user: sess.user,
+    session_expires_at: new Date(sess.exp).toISOString(),
+    quota: buildQuotaUsage(store, policy),
     apps: store.apps.map(({ pem_encrypted: _p, ...rest }) => rest),
     templates: store.templates,
     automations: store.automations,
@@ -964,27 +1237,30 @@ app.get("/api/state", async (c) => {
 });
 
 app.get("/api/repos", async (c) => {
-  const tok = await getOAuthToken(c);
-  if (!tok) return c.json([]);
-  const store = await loadStore(c.env);
-  return c.json(await fetchUserRepos(tok, store.settings.api_version));
+  const { sess, store } = await loadCurrentStore(c);
+  const appId = c.req.query("app_id") || undefined;
+  const bypass = c.req.query("refresh") === "1";
+  const oauthTok = await getOAuthToken(c);
+  const { items, source } = await resolveReposForContext(c.env, store, sess.tenant_id, appId, oauthTok, bypass);
+  c.header("X-Repo-Source", source);
+  return c.json(items);
 });
 
 app.post("/api/repos/preview", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
-  const tok = await getOAuthToken(c);
-  if (!tok) return c.json({ matches: [] });
-  const store = await loadStore(c.env);
-  const repos = await fetchUserRepos(tok, store.settings.api_version);
-  return c.json({ matches: filterReposByRegex(repos, body) });
+  const { sess, store } = await loadCurrentStore(c);
+  const oauthTok = await getOAuthToken(c);
+  const { items } = await resolveReposForContext(c.env, store, sess.tenant_id, body.app_id ? String(body.app_id) : undefined, oauthTok);
+  return c.json({ matches: filterReposByRegex(items, body) });
 });
 
-// Apps CRUD + live permissions probe
+// ==================== APPS CRUD ====================
+
 app.get("/api/apps/:id/permissions", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const item = store.apps.find((a) => a.id === c.req.param("id"));
   if (!item || !item.pem_encrypted) throw new HttpError(404, "App or PEM not found");
-  const pem = await decryptSecret(item.pem_encrypted, getSecret(c.env, "ENCRYPTION_KEY"));
+  const pem = await decryptAppPem(item, c.env, sess.tenant_id);
   const permissions = await fetchInstallationPermissions(
     item,
     pem,
@@ -996,21 +1272,27 @@ app.get("/api/apps/:id/permissions", async (c) => {
 
 app.post("/api/apps", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
+  if (!sess.user.is_admin && store.apps.length >= policy.max_apps_per_user) {
+    return c.json({ error: `App quota reached (max ${policy.max_apps_per_user})` }, 429);
+  }
+  const appId = crypto.randomUUID().slice(0, 12);
   const encKey = getSecret(c.env, "ENCRYPTION_KEY");
   const item: AppConfig = {
-    id: crypto.randomUUID().slice(0, 12),
+    id: appId,
     name: String(body.name || "").trim(),
     client_id: String(body.client_id || "").trim(),
     installation_id: String(body.installation_id || "").trim(),
     hostname: String(body.hostname || "api.github.com").trim(),
-    has_pem: Boolean(body.pem_content),
-    pem_encrypted: body.pem_content ? await encryptSecret(String(body.pem_content), encKey) : undefined,
+    has_pem: Boolean(body.pem_content || body.pem),
+    pem_encrypted: (body.pem_content || body.pem)
+      ? await encryptTenantSecret(String(body.pem_content || body.pem), encKey, sess.tenant_id, `pem:${appId}`)
+      : undefined,
   };
   if (!item.name || !item.client_id) return c.json({ error: "Name and Client/App ID required" }, 400);
   store.apps.push(item);
   pushLog(store, "app_create", item.name, `ID=${item.client_id}`);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   const { pem_encrypted: _p, ...pub } = item;
   return c.json(pub);
 });
@@ -1018,37 +1300,45 @@ app.post("/api/apps", async (c) => {
 app.put("/api/apps/:id", async (c) => {
   const id = c.req.param("id");
   const body = (await c.req.json()) as Record<string, any>;
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const item = store.apps.find((a) => a.id === id);
   if (!item) return c.json({ error: "App not found" }, 404);
   if (body.name !== undefined) item.name = String(body.name).trim();
   if (body.client_id !== undefined) item.client_id = String(body.client_id).trim();
   if (body.installation_id !== undefined) item.installation_id = String(body.installation_id).trim();
   if (body.hostname !== undefined) item.hostname = String(body.hostname).trim() || "api.github.com";
-  if (body.pem_content) {
-    item.pem_encrypted = await encryptSecret(String(body.pem_content), getSecret(c.env, "ENCRYPTION_KEY"));
+  const pemInput = body.pem_content || body.pem;
+  if (pemInput) {
+    item.pem_encrypted = await encryptTenantSecret(
+      String(pemInput),
+      getSecret(c.env, "ENCRYPTION_KEY"),
+      sess.tenant_id,
+      `pem:${item.id}`
+    );
     item.has_pem = true;
   }
-  await saveStore(c.env, store);
+  repoListCache.delete(`${sess.tenant_id}:${item.id}`);
+  await saveCurrentStore(c, sess, store);
   const { pem_encrypted: _p, ...pub } = item;
   return c.json(pub);
 });
 
 app.delete("/api/apps/:id", async (c) => {
   const id = c.req.param("id");
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   store.apps = store.apps.filter((a) => a.id !== id);
-  await saveStore(c.env, store);
+  repoListCache.delete(`${sess.tenant_id}:${id}`);
+  await saveCurrentStore(c, sess, store);
   return c.json({ ok: true });
 });
 
 app.post("/api/installations/detect", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
-  const store = await loadStore(c.env);
-  let pem = String(body.pem_content || "");
+  const { sess, store } = await loadCurrentStore(c);
+  let pem = String(body.pem_content || body.pem || "");
   if (!pem && body.app_id) {
     const existing = store.apps.find((a) => a.id === body.app_id);
-    if (existing?.pem_encrypted) pem = await decryptSecret(existing.pem_encrypted, getSecret(c.env, "ENCRYPTION_KEY"));
+    if (existing?.pem_encrypted) pem = await decryptAppPem(existing, c.env, sess.tenant_id);
   }
   if (!pem) return c.json({ error: "PEM key required" }, 400);
   const jwt = await signGitHubAppJwt(String(body.client_id || ""), pem, store.settings.jwt_duration_min || 5);
@@ -1062,21 +1352,25 @@ app.post("/api/installations/detect", async (c) => {
   return c.json(list.map((i) => ({ id: String(i.id), account: i.account?.login || "", repository_selection: i.repository_selection || "" })));
 });
 
-// Templates CRUD + Duplicate + Import + Batch
+// ==================== TEMPLATES CRUD ====================
+
 app.post("/api/templates", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
   if (!body.name?.trim()) return c.json({ error: "Template name required" }, 400);
   if (body.repo_include_regex) safeRegex(body.repo_include_regex);
   if (body.repo_exclude_regex) safeRegex(body.repo_exclude_regex);
   if (body.name_regex) safeRegex(body.name_regex);
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
+  if (!sess.user.is_admin && store.templates.length >= policy.max_templates_per_user) {
+    return c.json({ error: `Template quota reached (max ${policy.max_templates_per_user})` }, 429);
+  }
   const item = normalizeTemplate({ ...body, id: crypto.randomUUID().slice(0, 12) });
   if (item.expiry_mode === "auto_revoke" || item.expiry_mode === "proxy_lease") {
     computeTargetExpiry(item);
   }
   store.templates.push(item);
   pushLog(store, "template_create", item.name, `mode=${item.expiry_mode}`);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json(item);
 });
 
@@ -1086,7 +1380,7 @@ app.put("/api/templates/:id", async (c) => {
   if (body.repo_include_regex) safeRegex(body.repo_include_regex);
   if (body.repo_exclude_regex) safeRegex(body.repo_exclude_regex);
   if (body.name_regex) safeRegex(body.name_regex);
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const idx = store.templates.findIndex((t) => t.id === id);
   if (idx < 0) return c.json({ error: "Template not found" }, 404);
   const updated = normalizeTemplate({ ...store.templates[idx], ...body, id });
@@ -1095,28 +1389,32 @@ app.put("/api/templates/:id", async (c) => {
   }
   store.templates[idx] = updated;
   pushLog(store, "template_update", updated.name, `mode=${updated.expiry_mode}`);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json(updated);
 });
 
 app.post("/api/templates/:id/duplicate", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
+  if (!sess.user.is_admin && store.templates.length >= policy.max_templates_per_user) {
+    return c.json({ error: `Template quota reached (max ${policy.max_templates_per_user})` }, 429);
+  }
   const src = store.templates.find((t) => t.id === c.req.param("id"));
   if (!src) return c.json({ error: "Template not found" }, 404);
   const existingNames = new Set(store.templates.map((t) => t.name));
   const copy = cloneTemplate(src, existingNames);
   store.templates.push(copy);
   pushLog(store, "template_duplicate", copy.name, `from=${src.name}`);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json(copy);
 });
 
 app.post("/api/templates/batch-duplicate", async (c) => {
   const { ids } = (await c.req.json()) as { ids: string[] };
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
   const existingNames = new Set(store.templates.map((t) => t.name));
   const created: TokenTemplate[] = [];
   for (const id of ids || []) {
+    if (!sess.user.is_admin && store.templates.length >= policy.max_templates_per_user) break;
     const src = store.templates.find((t) => t.id === id);
     if (!src) continue;
     const copy = cloneTemplate(src, existingNames);
@@ -1124,7 +1422,7 @@ app.post("/api/templates/batch-duplicate", async (c) => {
     created.push(copy);
   }
   pushLog(store, "template_batch_duplicate", `${created.length}`, "batch duplicate");
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ created });
 });
 
@@ -1136,12 +1434,13 @@ app.post("/api/templates/import", async (c) => {
       ? (payload as { templates: unknown[] }).templates
       : [];
   if (!list.length) return c.json({ error: "No templates in JSON" }, 400);
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
   const existingNames = new Set(store.templates.map((t) => t.name));
   const defaultAppId = store.apps[0]?.id || "";
   const appIds = new Set(store.apps.map((a) => a.id));
   const imported: TokenTemplate[] = [];
   for (const raw of list) {
+    if (!sess.user.is_admin && store.templates.length >= policy.max_templates_per_user) break;
     if (!raw || typeof raw !== "object") continue;
     const b = raw as Record<string, any>;
     if (b.repo_include_regex) safeRegex(String(b.repo_include_regex));
@@ -1156,61 +1455,77 @@ app.post("/api/templates/import", async (c) => {
     imported.push(item);
   }
   pushLog(store, "template_import", `${imported.length}`, "JSON import");
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ imported: imported.length, items: imported });
 });
 
 app.delete("/api/templates/:id", async (c) => {
   const id = c.req.param("id");
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   store.templates = store.templates.filter((t) => t.id !== id);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ ok: true });
 });
 
 app.post("/api/templates/batch-delete", async (c) => {
   const { ids } = (await c.req.json()) as { ids: string[] };
   const set = new Set(ids || []);
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const before = store.templates.length;
   store.templates = store.templates.filter((t) => !set.has(t.id));
   pushLog(store, "template_batch_delete", `${before - store.templates.length}`, "batch delete");
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ deleted: before - store.templates.length });
 });
 
 app.post("/api/templates/batch-generate", async (c) => {
   const { ids } = (await c.req.json()) as { ids: string[] };
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
   const oauthTok = await getOAuthToken(c);
   const results: IssuedTokenRecord[] = [];
   const errors: Array<{ id: string; error: string }> = [];
   for (const id of ids || []) {
     try {
-      results.push(toPublicToken(await issueFromTemplate(c.env, store, id, "batch-manual", oauthTok)));
+      results.push(
+        toPublicToken(
+          await issueFromTemplate(c.env, store, sess.tenant_id, policy, Boolean(sess.user.is_admin), id, "batch-manual", oauthTok)
+        )
+      );
     } catch (e) {
       errors.push({ id, error: e instanceof Error ? e.message : String(e) });
     }
   }
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
+  await touchTenantRegistry(c.env, sess.tenant_id, sess.user, store.daily_issues);
   return c.json({ results, errors });
 });
 
 app.post("/api/templates/:id/generate", async (c) => {
-  const store = await loadStore(c.env);
-  const rec = await issueFromTemplate(c.env, store, c.req.param("id"), "manual", await getOAuthToken(c));
-  await saveStore(c.env, store);
+  const { sess, store, policy } = await loadCurrentStore(c);
+  const rec = await issueFromTemplate(
+    c.env,
+    store,
+    sess.tenant_id,
+    policy,
+    Boolean(sess.user.is_admin),
+    c.req.param("id"),
+    "manual",
+    await getOAuthToken(c)
+  );
+  await saveCurrentStore(c, sess, store);
+  await touchTenantRegistry(c.env, sess.tenant_id, sess.user, store.daily_issues);
   return c.json(toPublicToken(rec));
 });
 
-// Tokens revoke / exchange / prune
+// ==================== TOKENS REVOKE / EXCHANGE / PRUNE ====================
+
 app.post("/api/tokens/:id/exchange", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const rec = store.tokens.find((t) => t.id === c.req.param("id"));
   if (!rec || rec.token_kind !== "proxy") throw new HttpError(404, "Proxy lease token not found");
   if (rec.revoked) throw new HttpError(400, "Proxy lease token has been revoked");
   if (isTokenExpired(rec)) throw new HttpError(400, "Proxy lease token has expired");
-  const fresh = await ensureFreshUpstreamForProxy(c.env, store, rec, 15 * 60000);
+  const fresh = await ensureFreshUpstreamForProxy(c.env, store, sess.tenant_id, rec, 15 * 60_000, false);
   return c.json({
     token: fresh.token,
     expires_at: fresh.expires_at,
@@ -1220,13 +1535,15 @@ app.post("/api/tokens/:id/exchange", async (c) => {
 
 app.post("/api/tokens/revoke", async (c) => {
   const { id, token, hostname } = (await c.req.json()) as { id?: string; token?: string; hostname?: string };
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const target = store.tokens.find((t) => (id && t.id === id) || (token && t.token === token));
   if (target) {
     if (target.token_kind === "proxy") {
       if (target.upstream_token) {
         await revokeTokenUpstream(target.upstream_token, target.hostname, store.settings.api_version);
       }
+      await removeProxyTokenIndex(c.env, target.token);
+      upstreamProxyCache.delete(`${sess.tenant_id}:${target.id}`);
       target.revoked = true;
     } else {
       await revokeTokenUpstream(target.token, target.hostname, store.settings.api_version);
@@ -1237,20 +1554,22 @@ app.post("/api/tokens/revoke", async (c) => {
     await revokeTokenUpstream(String(token), String(hostname || "api.github.com"), store.settings.api_version);
     pushLog(store, "manual_revoke", String(token).slice(0, 12) + "...", "manual");
   }
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ ok: true });
 });
 
 app.post("/api/tokens/batch-revoke", async (c) => {
   const { ids } = (await c.req.json()) as { ids: string[] };
   const set = new Set(ids || []);
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   let revoked = 0;
   for (const t of store.tokens) {
     if (!t.revoked && set.has(t.id)) {
       try {
         if (t.token_kind === "proxy") {
           if (t.upstream_token) await revokeTokenUpstream(t.upstream_token, t.hostname, store.settings.api_version);
+          await removeProxyTokenIndex(c.env, t.token);
+          upstreamProxyCache.delete(`${sess.tenant_id}:${t.id}`);
         } else {
           await revokeTokenUpstream(t.token, t.hostname, store.settings.api_version);
         }
@@ -1263,86 +1582,115 @@ app.post("/api/tokens/batch-revoke", async (c) => {
     }
   }
   pushLog(store, "batch_revoke", `${revoked}`, "batch revoke");
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ revoked });
 });
 
 app.post("/api/tokens/prune", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const nowMs = Date.now();
   const before = store.tokens.length;
+  const removedTokens = store.tokens.filter((t) => t.revoked || isTokenExpired(t, nowMs));
+  for (const t of removedTokens) {
+    if (t.token_kind === "proxy") {
+      await removeProxyTokenIndex(c.env, t.token);
+      upstreamProxyCache.delete(`${sess.tenant_id}:${t.id}`);
+    }
+  }
   store.tokens = store.tokens.filter((t) => !t.revoked && !isTokenExpired(t, nowMs));
   const removed = before - store.tokens.length;
   pushLog(store, "tokens_prune", `${removed}`, "removed expired and revoked");
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ removed });
 });
 
-// Automations CRUD + Run all
+// ==================== AUTOMATIONS CRUD ====================
+
 app.post("/api/automations", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
   if (!body.name?.trim() || !body.template_id) return c.json({ error: "Name and template required" }, 400);
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const item = normalizeJob({ ...body, id: crypto.randomUUID().slice(0, 12) });
   item.next_run_at = computeNextRunIso(item, new Date());
   store.automations.push(item);
   pushLog(store, "automation_create", item.name, `next=${item.next_run_at}`);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json(item);
 });
 
 app.put("/api/automations/:id", async (c) => {
   const id = c.req.param("id");
   const body = (await c.req.json()) as Record<string, any>;
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   const idx = store.automations.findIndex((a) => a.id === id);
   if (idx < 0) return c.json({ error: "Job not found" }, 404);
   store.automations[idx] = normalizeJob({ ...store.automations[idx], ...body, id });
   store.automations[idx].next_run_at = computeNextRunIso(store.automations[idx], new Date());
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json(store.automations[idx]);
 });
 
 app.delete("/api/automations/:id", async (c) => {
   const id = c.req.param("id");
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   store.automations = store.automations.filter((a) => a.id !== id);
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json({ ok: true });
 });
 
 app.post("/api/automations/:id/run", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
   const job = store.automations.find((a) => a.id === c.req.param("id"));
   if (!job) return c.json({ error: "Job not found" }, 404);
-  const rec = await issueFromTemplate(c.env, store, job.template_id, `manual-job:${job.name}`, await getOAuthToken(c));
+  const rec = await issueFromTemplate(
+    c.env,
+    store,
+    sess.tenant_id,
+    policy,
+    Boolean(sess.user.is_admin),
+    job.template_id,
+    `manual-job:${job.name}`,
+    await getOAuthToken(c)
+  );
   job.last_run_at = nowIso();
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
+  await touchTenantRegistry(c.env, sess.tenant_id, sess.user, store.daily_issues);
   return c.json(toPublicToken(rec));
 });
 
 app.post("/api/automations/run-all", async (c) => {
-  const store = await loadStore(c.env);
+  const { sess, store, policy } = await loadCurrentStore(c);
   const oauthTok = await getOAuthToken(c);
   const results: IssuedTokenRecord[] = [];
   const errors: Array<{ job: string; error: string }> = [];
   for (const job of store.automations.filter((j) => j.enabled)) {
     try {
-      const rec = await issueFromTemplate(c.env, store, job.template_id, `batch-job:${job.name}`, oauthTok);
+      const rec = await issueFromTemplate(
+        c.env,
+        store,
+        sess.tenant_id,
+        policy,
+        Boolean(sess.user.is_admin),
+        job.template_id,
+        `batch-job:${job.name}`,
+        oauthTok
+      );
       job.last_run_at = nowIso();
       results.push(toPublicToken(rec));
     } catch (e) {
       errors.push({ job: job.name, error: e instanceof Error ? e.message : String(e) });
     }
   }
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
+  await touchTenantRegistry(c.env, sess.tenant_id, sess.user, store.daily_issues);
   return c.json({ results, errors });
 });
 
-// Settings
+// ==================== SETTINGS ====================
+
 app.put("/api/settings", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
-  const store = await loadStore(c.env);
+  const { sess, store } = await loadCurrentStore(c);
   store.settings = {
     api_version: String(body.api_version || "2026-03-10").trim(),
     jwt_duration_min: Math.max(1, Math.min(10, Number(body.jwt_duration_min || 5))),
@@ -1350,59 +1698,124 @@ app.put("/api/settings", async (c) => {
     webhook_url: String(body.webhook_url || "").trim(),
     webhook_headers: body.webhook_headers || {},
   };
-  await saveStore(c.env, store);
+  await saveCurrentStore(c, sess, store);
   return c.json(store.settings);
 });
 
-// Static assets
+// ==================== ADMIN CONTROLS (ZERO-VISIBILITY PRIVACY) ====================
+
+app.use("/api/admin/*", async (c, next) => {
+  const sess = requireSession(c);
+  if (!sess.user.is_admin) return c.json({ error: "Admin privileges required" }, 403);
+  return next();
+});
+
+app.get("/api/admin/overview", async (c) => {
+  const policy = await loadAdminPolicy(c.env, true);
+  const reg = await loadTenantRegistry(c.env);
+  const cronTenants = await loadCronActiveTenants(c.env);
+  const users = Object.values(reg).sort((a, b) => b.last_seen_at.localeCompare(a.last_seen_at));
+  return c.json({
+    policy,
+    users,
+    stats: {
+      total_users: users.length,
+      active_cron_tenants: cronTenants.length,
+      cf_rate_limiter_bound: Boolean(c.env.RATE_LIMITER),
+      cf_access_required: c.env.CF_ACCESS_REQUIRED === "true",
+    },
+  });
+});
+
+app.put("/api/admin/policy", async (c) => {
+  const body = (await c.req.json()) as Partial<AdminPolicy>;
+  const current = await loadAdminPolicy(c.env, true);
+  const cleanList = (arr: unknown): string[] =>
+    Array.isArray(arr)
+      ? Array.from(new Set(arr.map((x) => String(x).trim().toLowerCase()).filter(Boolean)))
+      : [];
+  const next: AdminPolicy = {
+    access_mode: body.access_mode === "allowlist" ? "allowlist" : body.access_mode === "open" ? "open" : current.access_mode,
+    allowed_users: body.allowed_users !== undefined ? cleanList(body.allowed_users) : current.allowed_users,
+    banned_users: body.banned_users !== undefined ? cleanList(body.banned_users) : current.banned_users,
+    max_users: Math.max(1, Math.min(1000, Number(body.max_users ?? current.max_users))),
+    max_apps_per_user: Math.max(1, Math.min(100, Number(body.max_apps_per_user ?? current.max_apps_per_user))),
+    max_templates_per_user: Math.max(1, Math.min(200, Number(body.max_templates_per_user ?? current.max_templates_per_user))),
+    max_tokens_per_user: Math.max(1, Math.min(200, Number(body.max_tokens_per_user ?? current.max_tokens_per_user))),
+    daily_issue_limit: Math.max(1, Math.min(10000, Number(body.daily_issue_limit ?? current.daily_issue_limit))),
+    rate_limit_rpm: Math.max(5, Math.min(1000, Number(body.rate_limit_rpm ?? current.rate_limit_rpm))),
+    max_concurrency_per_user: Math.max(1, Math.min(50, Number(body.max_concurrency_per_user ?? current.max_concurrency_per_user))),
+    session_ttl_hours: Math.max(1, Math.min(720, Number(body.session_ttl_hours ?? current.session_ttl_hours))),
+  };
+  await saveAdminPolicy(c.env, next);
+  return c.json(next);
+});
+
+// ==================== STATIC ASSETS ====================
+
 app.get("/", (c) => {
   if (c.req.query("code") && c.req.query("state")) return handleOAuthCallback(c);
   return c.env.ASSETS.fetch(c.req.raw);
 });
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
+// ==================== FREE-TIER-SAFE MULTI-TENANT CRON ====================
+
+async function processTenantCron(env: WorkerEnv, tenantId: string, policy: AdminPolicy, now: Date) {
+  const encKey = getSecret(env, "ENCRYPTION_KEY");
+  const store = await loadTenantStore(env, tenantId, encKey, false);
+  const nowTs = now.getTime();
+  let dirty = false;
+
+  for (const tok of store.tokens.filter((x) => !x.revoked)) {
+    if (tok.auto_revoke_at && nowTs >= new Date(tok.auto_revoke_at).getTime()) {
+      try {
+        await revokeTokenUpstream(tok.token, tok.hostname, store.settings.api_version);
+        tok.revoked = true;
+        pushLog(store, "cron_auto_revoke", tok.batch_name, "auto revoked");
+        await notifyWebhook(store.settings, { event: "token_revoked", batch_name: tok.batch_name });
+      } catch (e) {
+        pushLog(store, "cron_revoke_error", tok.batch_name, e instanceof Error ? e.message : String(e));
+      }
+      tok.auto_revoke_at = null;
+      dirty = true;
+    }
+  }
+
+  for (const job of store.automations) {
+    if (!job.enabled) continue;
+    if (!job.next_run_at || nowTs >= new Date(job.next_run_at).getTime()) {
+      job.last_run_at = nowIso();
+      if (job.trigger_type === "once") {
+        job.enabled = false;
+        job.next_run_at = "";
+      } else {
+        job.next_run_at = computeNextRunIso(job, now);
+      }
+      dirty = true;
+      try {
+        await issueFromTemplate(env, store, tenantId, policy, false, job.template_id, `cron:${job.name}`);
+      } catch (e) {
+        pushLog(store, "cron_job_error", job.name, e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  if (dirty) await saveTenantStore(env, tenantId, store, encKey);
+}
+
 export default {
   fetch: app.fetch,
-  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext) {
-    const store = await loadStore(env);
+  async scheduled(_controller: ScheduledController, env: WorkerEnv, _ctx: ExecutionContext) {
+    const policy = await loadAdminPolicy(env);
+    const activeTenants = await loadCronActiveTenants(env);
     const now = new Date();
-    const nowTs = now.getTime();
-    let dirty = false;
-
-    for (const tok of store.tokens.filter((x) => !x.revoked)) {
-      if (tok.auto_revoke_at && nowTs >= new Date(tok.auto_revoke_at).getTime()) {
-        try {
-          await revokeTokenUpstream(tok.token, tok.hostname, store.settings.api_version);
-          tok.revoked = true;
-          pushLog(store, "cron_auto_revoke", tok.batch_name, "auto revoked");
-          await notifyWebhook(store.settings, { event: "token_revoked", batch_name: tok.batch_name });
-        } catch (e) {
-          pushLog(store, "cron_revoke_error", tok.batch_name, e instanceof Error ? e.message : String(e));
-        }
-        tok.auto_revoke_at = null;
-        dirty = true;
+    for (const tenantId of activeTenants) {
+      try {
+        await processTenantCron(env, tenantId, policy, now);
+      } catch {
+        // Isolate tenant cron failures so one tenant never blocks others
       }
     }
-
-    for (const job of store.automations) {
-      if (!job.enabled) continue;
-      if (!job.next_run_at || nowTs >= new Date(job.next_run_at).getTime()) {
-        job.last_run_at = nowIso();
-        if (job.trigger_type === "once") {
-          job.enabled = false;
-          job.next_run_at = "";
-        } else {
-          job.next_run_at = computeNextRunIso(job, now);
-        }
-        dirty = true;
-        try {
-          await issueFromTemplate(env, store, job.template_id, `cron:${job.name}`);
-        } catch (e) {
-          pushLog(store, "cron_job_error", job.name, e instanceof Error ? e.message : String(e));
-        }
-      }
-    }
-
-    if (dirty) await saveStore(env, store);
   },
 };

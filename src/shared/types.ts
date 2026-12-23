@@ -78,6 +78,7 @@ export type ExpiryMode = "proxy_lease" | "natural" | "auto_revoke";
 export type ExpiryTarget = "duration" | "calendar";
 export type TtlUnit = "seconds" | "minutes" | "hours" | "days";
 export type TokenKind = "proxy" | "native";
+export type AccessMode = "open" | "allowlist";
 
 export interface AppConfig {
   id: string;
@@ -173,7 +174,47 @@ export interface RepoItem {
 }
 
 export interface UserInfo {
+  id?: string;
   login: string;
   avatar_url: string;
   name: string;
+  is_admin?: boolean;
+}
+
+export interface AdminPolicy {
+  access_mode: AccessMode;
+  allowed_users: string[];
+  banned_users: string[];
+  max_users: number;
+  max_apps_per_user: number;
+  max_templates_per_user: number;
+  max_tokens_per_user: number;
+  daily_issue_limit: number;
+  rate_limit_rpm: number;
+  max_concurrency_per_user: number;
+  session_ttl_hours: number;
+}
+
+export interface TenantSummary {
+  tenant_id: string;
+  login: string;
+  name: string;
+  avatar_url: string;
+  created_at: string;
+  last_seen_at: string;
+  daily_issue_date: string;
+  daily_issues: number;
+}
+
+export interface QuotaUsage {
+  apps: number;
+  max_apps: number;
+  templates: number;
+  max_templates: number;
+  tokens: number;
+  max_tokens: number;
+  daily_issues: number;
+  daily_issue_limit: number;
+  rate_limit_rpm: number;
+  max_concurrency: number;
 }

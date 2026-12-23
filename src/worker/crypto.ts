@@ -32,7 +32,7 @@ function wrapPkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
   const algId = new Uint8Array([
     0x30, 0x0d,
     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
-    0x05, 0x00
+    0x05, 0x00,
   ]);
   const octLen = encodeAsn1Len(pkcs1.length);
   const oct = new Uint8Array(1 + octLen.length + pkcs1.length);
@@ -53,6 +53,16 @@ function wrapPkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
   off += algId.length;
   out.set(oct, off);
   return out;
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", te.encode(input));
+  const arr = new Uint8Array(buf);
+  let hex = "";
+  for (let i = 0; i < arr.length; i++) {
+    hex += arr[i].toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 export async function signGitHubAppJwt(clientId: string, pem: string, durationMin = 5): Promise<string> {
@@ -85,13 +95,37 @@ export async function signGitHubAppJwt(clientId: string, pem: string, durationMi
   return `${data}.${b64urlEncode(new Uint8Array(sig))}`;
 }
 
-async function deriveAesKey(secret: string): Promise<CryptoKey> {
+async function deriveLegacyAesKey(secret: string): Promise<CryptoKey> {
   const hash = await crypto.subtle.digest("SHA-256", te.encode(secret));
   return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
+const HKDF_SALT = te.encode("gh-token-studio:tenant-hkdf:v2");
+
+async function deriveTenantAesKey(masterSecret: string, tenantId: string, purpose: string): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    te.encode(masterSecret),
+    { name: "HKDF" },
+    false,
+    ["deriveKey"]
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: HKDF_SALT,
+      info: te.encode(`${purpose}:${tenantId}`),
+    },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
 export async function encryptSecret(plain: string, secret: string): Promise<string> {
-  const key = await deriveAesKey(secret);
+  const key = await deriveLegacyAesKey(secret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, te.encode(plain));
   return `${b64urlEncode(iv)}.${b64urlEncode(new Uint8Array(ct))}`;
@@ -100,11 +134,50 @@ export async function encryptSecret(plain: string, secret: string): Promise<stri
 export async function decryptSecret(cipher: string, secret: string): Promise<string> {
   const [ivStr, ctStr] = cipher.split(".");
   if (!ivStr || !ctStr) throw new Error("密文格式损坏");
-  const key = await deriveAesKey(secret);
+  const key = await deriveLegacyAesKey(secret);
   const pt = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: b64urlDecode(ivStr) as BufferSource },
     key,
     b64urlDecode(ctStr) as BufferSource
+  );
+  return td.decode(pt);
+}
+
+export async function encryptTenantSecret(
+  plain: string,
+  masterSecret: string,
+  tenantId: string,
+  purpose: string
+): Promise<string> {
+  const key = await deriveTenantAesKey(masterSecret, tenantId, purpose);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = te.encode(`${purpose}:${tenantId}`);
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad },
+    key,
+    te.encode(plain)
+  );
+  return `v2.${b64urlEncode(iv)}.${b64urlEncode(new Uint8Array(ct))}`;
+}
+
+export async function decryptTenantSecret(
+  cipher: string,
+  masterSecret: string,
+  tenantId: string,
+  purpose: string
+): Promise<string> {
+  if (!cipher.startsWith("v2.")) {
+    // Legacy v1 compatibility for migrated records
+    return decryptSecret(cipher, masterSecret);
+  }
+  const parts = cipher.split(".");
+  if (parts.length !== 3 || !parts[1] || !parts[2]) throw new Error("租户密文格式损坏");
+  const key = await deriveTenantAesKey(masterSecret, tenantId, purpose);
+  const aad = te.encode(`${purpose}:${tenantId}`);
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64urlDecode(parts[1]) as BufferSource, additionalData: aad },
+    key,
+    b64urlDecode(parts[2]) as BufferSource
   );
   return td.decode(pt);
 }

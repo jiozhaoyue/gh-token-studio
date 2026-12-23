@@ -13,8 +13,15 @@ binding = "GH_TOKEN_KV"
 id = "88828037df5c4bd6aca5d4c1c9d676b5"
 
 [triggers]
-crons = ["*/1 * * * *"]
+crons = ["*/5 * * * *"]
 
 [vars]
+ADMIN_GITHUB_USERS = "jiozhaoyue"
 ALLOWED_GITHUB_USERS = "jiozhaoyue"
+ACCESS_MODE = "open"
+MAX_USERS = "50"
+MAX_CONCURRENCY_PER_USER = "5"
+RATE_LIMIT_RPM = "60"
+DAILY_ISSUE_LIMIT = "100"
+SESSION_TTL_HOURS = "168"
 GITHUB_API_VERSION = "2026-03-10"

@@ -52,7 +52,10 @@ import {
   PERM_MAX_MAP,
   PERM_RANK,
   clampLevel,
+  type AdminPolicy,
   type AppConfig,
+  type QuotaUsage,
+  type TenantSummary,
   type AuditLog,
   type AutomationJob,
   type ExpiryMode,
@@ -82,7 +85,7 @@ import {
   type Locale,
 } from "./i18n";
 
-type Tab = "templates" | "tokens" | "automations" | "apps" | "settings";
+type Tab = "templates" | "tokens" | "automations" | "apps" | "settings" | "admin";
 type ThemeChoice = "day" | "night" | "auto";
 
 interface StudioState {
@@ -253,7 +256,19 @@ export function App() {
 
   const [authLoading, setAuthLoading] = useState(true);
   const [user, setUser] = useState<UserInfo | null>(null);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string>("");
+  const [quota, setQuota] = useState<QuotaUsage | null>(null);
   const [redirectingLogin, setRedirectingLogin] = useState(false);
+  const [adminPolicy, setAdminPolicy] = useState<AdminPolicy | null>(null);
+  const [adminUsers, setAdminUsers] = useState<TenantSummary[]>([]);
+  const [adminStats, setAdminStats] = useState<{
+    total_users: number;
+    active_cron_tenants: number;
+    cf_rate_limiter_bound: boolean;
+    cf_access_required: boolean;
+  } | null>(null);
+  const [adminAllowedText, setAdminAllowedText] = useState("");
+  const [adminBannedText, setAdminBannedText] = useState("");
 
   const [state, setState] = useState<StudioState>(EMPTY_STATE);
   const [tab, setTab] = useState<Tab>("templates");
@@ -290,7 +305,52 @@ export function App() {
       audit: auditRaw,
       settings: { ...EMPTY_STATE.settings, ...(data?.settings && typeof data.settings === "object" ? data.settings : {}) },
     });
+    if (typeof data?.session_expires_at === "string") setSessionExpiresAt(data.session_expires_at);
+    if (data?.quota && typeof data.quota === "object") setQuota(data.quota as QuotaUsage);
   }, []);
+
+  const loadAdminOverview = useCallback(async () => {
+    try {
+      const data = await apiFetch<{
+        policy: AdminPolicy;
+        users: TenantSummary[];
+        stats: { total_users: number; active_cron_tenants: number; cf_rate_limiter_bound: boolean; cf_access_required: boolean };
+      }>("/api/admin/overview");
+      setAdminPolicy(data.policy);
+      setAdminUsers(Array.isArray(data.users) ? data.users : []);
+      setAdminStats(data.stats || null);
+      setAdminAllowedText((data.policy.allowed_users || []).join(", "));
+      setAdminBannedText((data.policy.banned_users || []).join(", "));
+    } catch (e: any) {
+      flash("critical", e.message);
+    }
+  }, [flash]);
+
+  const handleSaveAdminPolicy = async (override?: Partial<AdminPolicy>) => {
+    if (!adminPolicy) return;
+    setBusy(true);
+    try {
+      const payload: Partial<AdminPolicy> = {
+        ...adminPolicy,
+        allowed_users: adminAllowedText.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+        banned_users: adminBannedText.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+        ...override,
+      };
+      const saved = await apiFetch<AdminPolicy>("/api/admin/policy", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      setAdminPolicy(saved);
+      setAdminAllowedText((saved.allowed_users || []).join(", "));
+      setAdminBannedText((saved.banned_users || []).join(", "));
+      flash("success", locale === "zh" ? "管理员策略已保存并生效" : "Admin policy saved");
+      await loadAdminOverview();
+    } catch (e: any) {
+      flash("critical", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -422,6 +482,8 @@ export function App() {
   const [extraReposText, setExtraReposText] = useState("");
   const [customPermsText, setCustomPermsText] = useState("");
   const [repoList, setRepoList] = useState<RepoItem[]>([]);
+  const [repoLoading, setRepoLoading] = useState(false);
+  const [repoError, setRepoError] = useState<string>("");
   const [repoSearch, setRepoSearch] = useState("");
   const [repoPreview, setRepoPreview] = useState<string[] | null>(null);
   const [appGrantedPerms, setAppGrantedPerms] = useState<Record<string, GrantedLevel> | null>(null);
@@ -429,22 +491,34 @@ export function App() {
   const [permGroupFilter, setPermGroupFilter] = useState<"all" | "repository" | "organization">("all");
   const [selectedPermKeys, setSelectedPermKeys] = useState<string[]>([]);
 
-  const loadAppContext = useCallback(async (appId: string) => {
+  const loadAppContext = useCallback(async (appId: string, forceRefresh = false) => {
     if (!appId) {
       setRepoList([]);
+      setRepoError("");
       setAppGrantedPerms(null);
       return;
     }
+    setRepoLoading(true);
+    setRepoError("");
     try {
-      const [reposRes, permsRes] = await Promise.all([
-        apiFetch<RepoItem[]>(`/api/repos?app_id=${encodeURIComponent(appId)}`),
+      const qs = forceRefresh ? "&refresh=1" : "";
+      const [reposOut, permsOut] = await Promise.allSettled([
+        apiFetch<RepoItem[]>(`/api/repos?app_id=${encodeURIComponent(appId)}${qs}`),
         apiFetch<{ permissions: Record<string, GrantedLevel> }>(`/api/apps/${encodeURIComponent(appId)}/permissions`),
       ]);
-      setRepoList(Array.isArray(reposRes) ? reposRes : []);
-      setAppGrantedPerms(permsRes?.permissions || null);
-    } catch {
-      setRepoList([]);
-      setAppGrantedPerms(null);
+      if (reposOut.status === "fulfilled") {
+        setRepoList(Array.isArray(reposOut.value) ? reposOut.value : []);
+      } else {
+        setRepoList([]);
+        setRepoError(reposOut.reason?.message || String(reposOut.reason || "Failed to load repositories"));
+      }
+      if (permsOut.status === "fulfilled") {
+        setAppGrantedPerms(permsOut.value?.permissions || null);
+      } else {
+        setAppGrantedPerms(null);
+      }
+    } finally {
+      setRepoLoading(false);
     }
   }, []);
 
@@ -1166,6 +1240,18 @@ export function App() {
                 <NavList.LeadingVisual><GearIcon /></NavList.LeadingVisual>
                 {t.navSettings}
               </NavList.Item>
+              {user?.is_admin && (
+                <NavList.Item
+                  aria-current={tab === "admin" ? "page" : undefined}
+                  onClick={() => {
+                    setTab("admin");
+                    loadAdminOverview();
+                  }}
+                >
+                  <NavList.LeadingVisual><LockIcon /></NavList.LeadingVisual>
+                  {locale === "zh" ? "管理员管控" : "Admin Controls"}
+                </NavList.Item>
+              )}
             </NavList.Group>
           </NavList>
         </PageLayout.Pane>
@@ -1644,11 +1730,14 @@ export function App() {
                         <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>{t.tplSecRepos}</Heading>
                         <GuideText>{t.tplGuideRepos}</GuideText>
                       </div>
-                      <Button size="small" leadingVisual={SyncIcon} disabled={!editingTpl.app_id} onClick={() => loadAppContext(editingTpl.app_id)}>
-                        {t.tplRefreshRepos}
+                      <Button size="small" leadingVisual={SyncIcon} disabled={!editingTpl.app_id || repoLoading} onClick={() => loadAppContext(editingTpl.app_id, true)}>
+                        {repoLoading ? (locale === "zh" ? "拉取中..." : "Loading...") : t.tplRefreshRepos}
                       </Button>
                     </div>
 
+                    {repoError && (
+                      <Banner title={locale === "zh" ? "仓库列表加载失败" : "Repository load failed"} variant="critical" description={repoError} />
+                    )}
                     <FormControl>
                       <FormControl.Label>{t.tplFieldRepoMode}</FormControl.Label>
                       <Select
@@ -2423,6 +2512,32 @@ export function App() {
                   </Stack>
                 </div>
 
+                {(sessionExpiresAt || quota) && (
+                  <div style={CARD_STYLE}>
+                    <Stack direction="vertical" gap="condensed">
+                      <Heading as="h3" style={{ fontSize: 15, marginBottom: 4 }}>
+                        {locale === "zh" ? "当前会话与多租户隔离配额" : "Session & Tenant Quota"}
+                      </Heading>
+                      <Stack direction="horizontal" gap="condensed" wrap="wrap">
+                        {sessionExpiresAt && (
+                          <Label variant="accent">
+                            {locale === "zh" ? "登录有效期至" : "Session expires"}: {formatLocalDateTime(sessionExpiresAt, locale)}
+                          </Label>
+                        )}
+                        {quota && (
+                          <>
+                            <Label variant="secondary">Apps: {quota.apps}/{quota.max_apps}</Label>
+                            <Label variant="secondary">{locale === "zh" ? "模板" : "Templates"}: {quota.templates}/{quota.max_templates}</Label>
+                            <Label variant="secondary">{locale === "zh" ? "有效令牌" : "Active Tokens"}: {quota.tokens}/{quota.max_tokens}</Label>
+                            <Label variant="secondary">{locale === "zh" ? "今日签发" : "Daily Issues"}: {quota.daily_issues}/{quota.daily_issue_limit}</Label>
+                            <Label variant="secondary">{locale === "zh" ? "限流/并发" : "Rate/Conc"}: {quota.rate_limit_rpm}/min · {quota.max_concurrency}</Label>
+                          </>
+                        )}
+                      </Stack>
+                    </Stack>
+                  </div>
+                )}
+
                 <div style={CARD_STYLE}>
                   <Stack direction="vertical" gap="condensed">
                     <div>
@@ -2439,6 +2554,144 @@ export function App() {
                         <GuideText>{formatLocalDateTime(a.ts, locale)}</GuideText>
                       </div>
                     ))}
+                  </Stack>
+                </div>
+              </Stack>
+            )}
+
+            {/* ================= ADMIN GOVERNANCE ================= */}
+            {tab === "admin" && user?.is_admin && (
+              <Stack direction="vertical" gap="normal">
+                <PageHeader>
+                  <PageHeader.TitleArea>
+                    <PageHeader.Title>{locale === "zh" ? "管理员多租户管控" : "Admin Multi-Tenant Controls"}</PageHeader.Title>
+                  </PageHeader.TitleArea>
+                  <PageHeader.Actions>
+                    <Button size="small" leadingVisual={SyncIcon} disabled={busy} onClick={loadAdminOverview}>
+                      {locale === "zh" ? "刷新" : "Refresh"}
+                    </Button>
+                  </PageHeader.Actions>
+                </PageHeader>
+
+                {adminStats && (
+                  <Stack direction="horizontal" gap="condensed" wrap="wrap">
+                    <Label variant="accent">{locale === "zh" ? "已注册租户" : "Tenants"}: {adminStats.total_users}/{adminPolicy?.max_users ?? 50}</Label>
+                    <Label variant="secondary">{locale === "zh" ? "活跃定时任务租户" : "Active Cron Tenants"}: {adminStats.active_cron_tenants}</Label>
+                    <Label variant={adminStats.cf_rate_limiter_bound ? "success" : "secondary"}>
+                      CF Rate Limiter: {adminStats.cf_rate_limiter_bound ? "ON" : "Isolate Fallback"}
+                    </Label>
+                    <Label variant={adminStats.cf_access_required ? "success" : "secondary"}>
+                      CF Zero Trust Access: {adminStats.cf_access_required ? "Required" : "Optional"}
+                    </Label>
+                  </Stack>
+                )}
+
+                {adminPolicy && (
+                  <div style={CARD_STYLE}>
+                    <Stack direction="vertical" gap="normal">
+                      <Heading as="h3" style={{ fontSize: 15 }}>
+                        {locale === "zh" ? "准入、限流与免费额度防护策略" : "Access, Rate Limit & Free-Tier Guardrails"}
+                      </Heading>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "登录准入模式" : "Access Mode"}</FormControl.Label>
+                          <Select
+                            block
+                            value={adminPolicy.access_mode}
+                            onChange={(e) => setAdminPolicy({ ...adminPolicy, access_mode: e.target.value as "open" | "allowlist" })}
+                          >
+                            <Select.Option value="open">{locale === "zh" ? "开放模式（任意 GitHub 账号独立加密隔离）" : "Open (Any GitHub account, isolated)"}</Select.Option>
+                            <Select.Option value="allowlist">{locale === "zh" ? "白名单模式（仅允许指定 GitHub 账号）" : "Allowlist Only"}</Select.Option>
+                          </Select>
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "全站最大用户数" : "Max Total Users"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={1000} value={String(adminPolicy.max_users)} onChange={(e) => setAdminPolicy({ ...adminPolicy, max_users: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "单用户每分钟限流 (RPM)" : "Rate Limit (req/min)"}</FormControl.Label>
+                          <TextInput block type="number" min={5} max={1000} value={String(adminPolicy.rate_limit_rpm)} onChange={(e) => setAdminPolicy({ ...adminPolicy, rate_limit_rpm: Math.max(5, Number(e.target.value) || 5) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "单用户最大并发数" : "Max Concurrency / User"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={50} value={String(adminPolicy.max_concurrency_per_user)} onChange={(e) => setAdminPolicy({ ...adminPolicy, max_concurrency_per_user: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "单用户每日签发上限" : "Daily Issue Limit / User"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={10000} value={String(adminPolicy.daily_issue_limit)} onChange={(e) => setAdminPolicy({ ...adminPolicy, daily_issue_limit: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "登录有效期（小时，滑动续期）" : "Session TTL (hours, sliding)"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={720} value={String(adminPolicy.session_ttl_hours)} onChange={(e) => setAdminPolicy({ ...adminPolicy, session_ttl_hours: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "单用户最大 App 数" : "Max Apps / User"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={100} value={String(adminPolicy.max_apps_per_user)} onChange={(e) => setAdminPolicy({ ...adminPolicy, max_apps_per_user: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "单用户最大模板数" : "Max Templates / User"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={200} value={String(adminPolicy.max_templates_per_user)} onChange={(e) => setAdminPolicy({ ...adminPolicy, max_templates_per_user: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                        <FormControl>
+                          <FormControl.Label>{locale === "zh" ? "单用户最大有效令牌数" : "Max Active Tokens / User"}</FormControl.Label>
+                          <TextInput block type="number" min={1} max={200} value={String(adminPolicy.max_tokens_per_user)} onChange={(e) => setAdminPolicy({ ...adminPolicy, max_tokens_per_user: Math.max(1, Number(e.target.value) || 1) })} />
+                        </FormControl>
+                      </div>
+
+                      <FormControl>
+                        <FormControl.Label>{locale === "zh" ? "允许登录的 GitHub 用户名白名单（逗号分隔）" : "Allowed GitHub Logins (comma-separated)"}</FormControl.Label>
+                        <TextInput block value={adminAllowedText} onChange={(e) => setAdminAllowedText(e.target.value)} />
+                      </FormControl>
+                      <FormControl>
+                        <FormControl.Label>{locale === "zh" ? "封禁的 GitHub 用户名（逗号分隔）" : "Banned GitHub Logins (comma-separated)"}</FormControl.Label>
+                        <TextInput block value={adminBannedText} onChange={(e) => setAdminBannedText(e.target.value)} />
+                      </FormControl>
+                      <div>
+                        <Button variant="primary" disabled={busy} onClick={() => handleSaveAdminPolicy()}>
+                          {locale === "zh" ? "保存管控策略" : "Save Policy"}
+                        </Button>
+                      </div>
+                    </Stack>
+                  </div>
+                )}
+
+                <div style={CARD_STYLE}>
+                  <Stack direction="vertical" gap="condensed">
+                    <Heading as="h3" style={{ fontSize: 15 }}>
+                      {locale === "zh" ? `租户列表（${adminUsers.length}）· 零隐私可见` : `Tenants (${adminUsers.length}) · Zero Secret Visibility`}
+                    </Heading>
+                    {adminUsers.map((u) => {
+                      const isBanned = (adminPolicy?.banned_users || []).includes(u.login.toLowerCase());
+                      return (
+                        <div key={u.tenant_id} style={{ ...SUBCARD_STYLE, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                          <Stack direction="horizontal" align="center" gap="condensed">
+                            {u.avatar_url && <Avatar src={u.avatar_url} size={24} alt={u.login} />}
+                            <Text style={{ fontWeight: 600 }}>{u.login}</Text>
+                            <Label variant="secondary">ID: {u.tenant_id}</Label>
+                            <Label variant="secondary">{locale === "zh" ? "今日签发" : "Today"}: {u.daily_issues}</Label>
+                            {isBanned && <Label variant="danger">{locale === "zh" ? "已封禁" : "Banned"}</Label>}
+                          </Stack>
+                          <Stack direction="horizontal" align="center" gap="condensed">
+                            <GuideText>{formatLocalDateTime(u.last_seen_at, locale)}</GuideText>
+                            {u.login.toLowerCase() !== user.login.toLowerCase() && (
+                              <Button
+                                size="small"
+                                variant={isBanned ? "default" : "danger"}
+                                disabled={busy}
+                                onClick={() => {
+                                  const cur = new Set(adminPolicy?.banned_users || []);
+                                  if (isBanned) cur.delete(u.login.toLowerCase());
+                                  else cur.add(u.login.toLowerCase());
+                                  handleSaveAdminPolicy({ banned_users: Array.from(cur) });
+                                }}
+                              >
+                                {isBanned ? (locale === "zh" ? "解封" : "Unban") : (locale === "zh" ? "封禁" : "Ban")}
+                              </Button>
+                            )}
+                          </Stack>
+                        </div>
+                      );
+                    })}
                   </Stack>
                 </div>
               </Stack>
