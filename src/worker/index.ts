@@ -40,6 +40,7 @@ import {
   lookupProxyTokenIndex,
   normalizeJob,
   normalizeTemplate,
+  pruneMap,
   removeProxyTokenIndex,
   saveAdminPolicy,
   saveLegacyStoreRaw,
@@ -230,6 +231,7 @@ async function getInstallationMetadataToken(
     token: data.token,
     expMs: Number.isFinite(expMs) ? expMs : Date.now() + 50 * 60_000,
   });
+  pruneMap(installMetaTokenCache);
   return data.token;
 }
 
@@ -288,6 +290,7 @@ async function fetchInstallationRepos(
 
   const items = Array.from(seen.values()).sort((a, b) => a.full_name.localeCompare(b.full_name));
   repoListCache.set(cacheKey, { ts: Date.now(), items });
+  pruneMap(repoListCache);
   return items;
 }
 
@@ -462,12 +465,16 @@ function computeNextRunIso(job: ReturnType<typeof normalizeJob>, from: Date): st
   const offsetMin = Number.isFinite(job.timezone_offset_min) ? job.timezone_offset_min : 0;
   const [hh, mm] = (job.time_of_day || "09:00").split(":").map((x) => Number(x) || 0);
 
-  if (job.trigger_type === "once" && job.run_date) {
-    const [y, m, d] = job.run_date.split("-").map((x) => Number(x) || 0);
-    if (y && m && d) {
-      const utcMs = Date.UTC(y, m - 1, d, hh, mm, 0, 0) + offsetMin * 60000;
-      return new Date(utcMs).toISOString();
+  if (job.trigger_type === "once") {
+    if (!job.run_date) {
+      throw new HttpError(400, "Run date is required for one-time jobs");
     }
+    const [y, m, d] = job.run_date.split("-").map((x) => Number(x) || 0);
+    if (!y || !m || !d) {
+      throw new HttpError(400, "Invalid run date format, expected YYYY-MM-DD");
+    }
+    const utcMs = Date.UTC(y, m - 1, d, hh, mm, 0, 0) + offsetMin * 60000;
+    return new Date(utcMs).toISOString();
   }
 
   const localNowMs = from.getTime() - offsetMin * 60000;
@@ -628,27 +635,33 @@ async function ensureFreshUpstreamForProxy(
   tenantId: string,
   rec: IssuedTokenRecord,
   minRemainingMs: number,
-  isLegacyStore: boolean
+  isLegacyStore: boolean,
+  forceRefresh = false
 ): Promise<{ token: string; expires_at: string }> {
   const nowMs = Date.now();
   const memKey = `${tenantId}:${rec.id}`;
-  const memCached = upstreamProxyCache.get(memKey);
-  if (memCached && memCached.expMs - nowMs >= minRemainingMs) {
-    return { token: memCached.token, expires_at: memCached.expires_at };
-  }
-
-  if (rec.upstream_token && rec.upstream_expires_at) {
-    const upExp = new Date(rec.upstream_expires_at).getTime();
-    if (Number.isFinite(upExp) && upExp - nowMs >= minRemainingMs) {
-      upstreamProxyCache.set(memKey, { token: rec.upstream_token, expires_at: rec.upstream_expires_at, expMs: upExp });
-      return { token: rec.upstream_token, expires_at: rec.upstream_expires_at };
+  if (!forceRefresh) {
+    const memCached = upstreamProxyCache.get(memKey);
+    if (memCached && memCached.expMs - nowMs >= minRemainingMs) {
+      return { token: memCached.token, expires_at: memCached.expires_at };
     }
+
+    if (rec.upstream_token && rec.upstream_expires_at) {
+      const upExp = new Date(rec.upstream_expires_at).getTime();
+      if (Number.isFinite(upExp) && upExp - nowMs >= minRemainingMs) {
+        upstreamProxyCache.set(memKey, { token: rec.upstream_token, expires_at: rec.upstream_expires_at, expMs: upExp });
+        pruneMap(upstreamProxyCache);
+        return { token: rec.upstream_token, expires_at: rec.upstream_expires_at };
+      }
+    }
+  } else {
+    upstreamProxyCache.delete(memKey);
   }
 
   const tpl = store.templates.find((t) => t.id === rec.template_id);
   const app = tpl ? store.apps.find((a) => a.id === tpl.app_id) : store.apps[0];
-  if (!app || !app.pem_encrypted) {
-    throw new HttpError(500, "Associated GitHub App or PEM key not found");
+  if (!app || !app.pem_encrypted || !app.installation_id) {
+    throw new HttpError(500, "Associated GitHub App, PEM key, or installation_id not found");
   }
 
   const permsReq: Record<string, PermissionLevel> = {};
@@ -665,6 +678,7 @@ async function ensureFreshUpstreamForProxy(
     expires_at: minted.expires_at,
     expMs: Number.isFinite(mintedExpMs) ? mintedExpMs : nowMs + 50 * 60_000,
   });
+  pruneMap(upstreamProxyCache);
   pushLog(store, "proxy_refresh", rec.batch_name, `upstream_exp=${minted.expires_at}`);
   if (isLegacyStore) {
     await saveLegacyStoreRaw(env, store);
@@ -686,11 +700,11 @@ async function issueFromTemplate(
 ): Promise<IssuedTokenRecord> {
   const dailyUsed = getDailyIssues(store);
   if (!isAdmin && dailyUsed >= policy.daily_issue_limit) {
-    throw new HttpError(429, `Daily token issuance quota exceeded (${policy.daily_issue_limit}/day)`);
+    throw new HttpError(429, `Daily token issuance quota exceeded: ${policy.daily_issue_limit} per day`);
   }
   const activeTokens = store.tokens.filter((t) => !t.revoked && !isTokenExpired(t)).length;
   if (!isAdmin && activeTokens >= policy.max_tokens_per_user) {
-    throw new HttpError(429, `Active token limit reached (${policy.max_tokens_per_user}); revoke or prune old tokens first`);
+    throw new HttpError(429, `Active token limit reached: ${policy.max_tokens_per_user}. Revoke or prune old tokens first`);
   }
 
   const tpl = store.templates.find((t) => t.id === tplId);
@@ -736,6 +750,8 @@ async function issueFromTemplate(
     if (!repos.length) throw new HttpError(400, "No repositories matched regex filter");
   }
 
+  const minted = await mintUpstreamGithubToken(env, store, tenantId, app, repos, tpl.permissions || {});
+
   if (tpl.revoke_previous) {
     for (const prev of store.tokens.filter((x) => x.template_id === tpl.id && !x.revoked)) {
       try {
@@ -758,8 +774,6 @@ async function issueFromTemplate(
       }
     }
   }
-
-  const minted = await mintUpstreamGithubToken(env, store, tenantId, app, repos, tpl.permissions || {});
 
   let rec: IssuedTokenRecord;
   if (tpl.expiry_mode === "proxy_lease" && targetExpiry) {
@@ -901,7 +915,8 @@ app.get("/proxy/token", async (c) => {
     return c.json({ error: blocked.reason }, 429);
   }
   try {
-    const fresh = await ensureFreshUpstreamForProxy(c.env, store, tenantId, rec, 10 * 60_000, isLegacy);
+    const forceRefresh = c.req.query("refresh") === "1";
+    const fresh = await ensureFreshUpstreamForProxy(c.env, store, tenantId, rec, 10 * 60_000, isLegacy, forceRefresh);
     c.header("Cache-Control", "no-store");
     if (c.req.query("compact") === "1") {
       return c.json({
@@ -959,11 +974,23 @@ app.all("/proxy/api/*", async (c) => {
 
     const method = c.req.method.toUpperCase();
     const hasBody = method !== "GET" && method !== "HEAD";
-    const upstreamRes = await fetch(targetUrl, {
+    let upstreamRes = await fetch(targetUrl, {
       method,
       headers: fwdHeaders,
       body: hasBody ? c.req.raw.body : undefined,
     });
+
+    if (upstreamRes.status === 401) {
+      try {
+        const refreshed = await ensureFreshUpstreamForProxy(c.env, store, tenantId, rec, 10 * 60_000, isLegacy, true);
+        if (!hasBody) {
+          fwdHeaders.set("Authorization", `Bearer ${refreshed.token}`);
+          upstreamRes = await fetch(targetUrl, { method, headers: fwdHeaders });
+        }
+      } catch {
+        // Return original 401 if forced refresh fails
+      }
+    }
 
     const respHeaders = new Headers(upstreamRes.headers);
     respHeaders.set("X-Studio-Lease-Expires-At", rec.expires_at);
@@ -1049,7 +1076,7 @@ async function handleOAuthCallback(c: AppContext) {
   // Enforce max_users cap for brand-new non-admin users (protects Serverless Free Tier)
   const reg = await loadTenantRegistry(c.env);
   if (!admin && !reg[tenantId] && Object.keys(reg).length >= policy.max_users) {
-    return c.text(`403 Service capacity reached (max ${policy.max_users} users)`, 403);
+    return c.text(`403 Service capacity reached: max ${policy.max_users} users`, 403);
   }
 
   await touchTenantRegistry(c.env, tenantId, {
@@ -1063,6 +1090,7 @@ async function handleOAuthCallback(c: AppContext) {
   const ttlSec = isPersistent ? 0 : Math.min(MAX_COOKIE_AGE_SEC, Math.max(3600, policy.session_ttl_hours * 3600));
   const nowMs = Date.now();
   githubAuthCheckCache.set(tenantId, { ts: nowMs, valid: true });
+  pruneMap(githubAuthCheckCache);
   const sess: SessionData = {
     tenant_id: tenantId,
     user: {
@@ -1133,12 +1161,14 @@ app.use("*", async (c, next) => {
               );
               if (checkRes.status === 401) {
                 githubAuthCheckCache.set(sess.tenant_id, { ts: Date.now(), valid: false });
+                pruneMap(githubAuthCheckCache);
                 deleteCookie(c, "gh_studio_session", { path: "/" });
                 c.set("session", null);
                 return next();
               }
               if (checkRes.ok) {
                 githubAuthCheckCache.set(sess.tenant_id, { ts: Date.now(), valid: true });
+                pruneMap(githubAuthCheckCache);
               }
             } catch {
               // Transient network error never revokes session
@@ -1332,7 +1362,7 @@ app.post("/api/apps", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
   const { sess, store, policy } = await loadCurrentStore(c);
   if (!sess.user.is_admin && store.apps.length >= policy.max_apps_per_user) {
-    return c.json({ error: `App quota reached (max ${policy.max_apps_per_user})` }, 429);
+    return c.json({ error: `App quota reached: max ${policy.max_apps_per_user}` }, 429);
   }
   const appId = crypto.randomUUID().slice(0, 12);
   const encKey = getSecret(c.env, "ENCRYPTION_KEY");
@@ -1384,10 +1414,12 @@ app.put("/api/apps/:id", async (c) => {
 app.delete("/api/apps/:id", async (c) => {
   const id = c.req.param("id");
   const { sess, store } = await loadCurrentStore(c);
+  const affectedTemplates = store.templates.filter((t) => t.app_id === id).length;
   store.apps = store.apps.filter((a) => a.id !== id);
   repoListCache.delete(`${sess.tenant_id}:${id}`);
+  pushLog(store, "app_delete", id, `affected_templates=${affectedTemplates}`);
   await saveCurrentStore(c, sess, store);
-  return c.json({ ok: true });
+  return c.json({ ok: true, affected_templates: affectedTemplates });
 });
 
 app.post("/api/installations/detect", async (c) => {
@@ -1420,7 +1452,7 @@ app.post("/api/templates", async (c) => {
   if (body.name_regex) safeRegex(body.name_regex);
   const { sess, store, policy } = await loadCurrentStore(c);
   if (!sess.user.is_admin && store.templates.length >= policy.max_templates_per_user) {
-    return c.json({ error: `Template quota reached (max ${policy.max_templates_per_user})` }, 429);
+    return c.json({ error: `Template quota reached: max ${policy.max_templates_per_user}` }, 429);
   }
   const item = normalizeTemplate({ ...body, id: crypto.randomUUID().slice(0, 12) });
   if (item.expiry_mode === "auto_revoke" || item.expiry_mode === "proxy_lease") {
@@ -1454,7 +1486,7 @@ app.put("/api/templates/:id", async (c) => {
 app.post("/api/templates/:id/duplicate", async (c) => {
   const { sess, store, policy } = await loadCurrentStore(c);
   if (!sess.user.is_admin && store.templates.length >= policy.max_templates_per_user) {
-    return c.json({ error: `Template quota reached (max ${policy.max_templates_per_user})` }, 429);
+    return c.json({ error: `Template quota reached: max ${policy.max_templates_per_user}` }, 429);
   }
   const src = store.templates.find((t) => t.id === c.req.param("id"));
   if (!src) return c.json({ error: "Template not found" }, 404);
@@ -1749,12 +1781,25 @@ app.post("/api/automations/run-all", async (c) => {
 app.put("/api/settings", async (c) => {
   const body = (await c.req.json()) as Record<string, any>;
   const { sess, store } = await loadCurrentStore(c);
+  const apiVersion = String(body.api_version || "2026-03-10").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(apiVersion)) {
+    throw new HttpError(400, "Invalid GitHub API version format, expected YYYY-MM-DD");
+  }
+  const webhookEnabled = Boolean(body.webhook_enabled);
+  const webhookUrl = String(body.webhook_url || "").trim();
+  if (webhookEnabled && !/^https?:\/\//i.test(webhookUrl)) {
+    throw new HttpError(400, "Webhook URL must start with http:// or https://");
+  }
+  const webhookHeaders =
+    body.webhook_headers && typeof body.webhook_headers === "object" && !Array.isArray(body.webhook_headers)
+      ? body.webhook_headers
+      : {};
   store.settings = {
-    api_version: String(body.api_version || "2026-03-10").trim(),
+    api_version: apiVersion,
     jwt_duration_min: Math.max(1, Math.min(10, Number(body.jwt_duration_min || 5))),
-    webhook_enabled: Boolean(body.webhook_enabled),
-    webhook_url: String(body.webhook_url || "").trim(),
-    webhook_headers: body.webhook_headers || {},
+    webhook_enabled: webhookEnabled,
+    webhook_url: webhookUrl,
+    webhook_headers: webhookHeaders,
   };
   await saveCurrentStore(c, sess, store);
   return c.json(store.settings);
@@ -1826,7 +1871,13 @@ app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
 // ==================== FREE-TIER-SAFE MULTI-TENANT CRON ====================
 
-async function processTenantCron(env: WorkerEnv, tenantId: string, policy: AdminPolicy, now: Date) {
+async function processTenantCron(
+  env: WorkerEnv,
+  tenantId: string,
+  policy: AdminPolicy,
+  isTenantAdmin: boolean,
+  now: Date
+) {
   const encKey = getSecret(env, "ENCRYPTION_KEY");
   const store = await loadTenantStore(env, tenantId, encKey, false);
   const nowTs = now.getTime();
@@ -1837,12 +1888,19 @@ async function processTenantCron(env: WorkerEnv, tenantId: string, policy: Admin
       try {
         await revokeTokenUpstream(tok.token, tok.hostname, store.settings.api_version);
         tok.revoked = true;
+        tok.auto_revoke_at = null;
         pushLog(store, "cron_auto_revoke", tok.batch_name, "auto revoked");
         await notifyWebhook(store.settings, { event: "token_revoked", batch_name: tok.batch_name });
       } catch (e) {
-        pushLog(store, "cron_revoke_error", tok.batch_name, e instanceof Error ? e.message : String(e));
+        const msg = e instanceof Error ? e.message : String(e);
+        pushLog(store, "cron_revoke_error", tok.batch_name, msg);
+        const issuedMs = new Date(tok.issued_at).getTime();
+        const pastUpstreamLifetime = Number.isFinite(issuedMs) && nowTs - issuedMs > 65 * 60_000;
+        if (pastUpstreamLifetime) {
+          tok.revoked = true;
+          tok.auto_revoke_at = null;
+        }
       }
-      tok.auto_revoke_at = null;
       dirty = true;
     }
   }
@@ -1851,17 +1909,24 @@ async function processTenantCron(env: WorkerEnv, tenantId: string, policy: Admin
     if (!job.enabled) continue;
     if (!job.next_run_at || nowTs >= new Date(job.next_run_at).getTime()) {
       job.last_run_at = nowIso();
-      if (job.trigger_type === "once") {
-        job.enabled = false;
-        job.next_run_at = "";
-      } else {
-        job.next_run_at = computeNextRunIso(job, now);
-      }
       dirty = true;
       try {
-        await issueFromTemplate(env, store, tenantId, policy, false, job.template_id, `cron:${job.name}`);
+        await issueFromTemplate(env, store, tenantId, policy, isTenantAdmin, job.template_id, `cron:${job.name}`);
+        if (job.trigger_type === "once") {
+          job.enabled = false;
+          job.next_run_at = "";
+        } else {
+          job.next_run_at = computeNextRunIso(job, now);
+        }
       } catch (e) {
         pushLog(store, "cron_job_error", job.name, e instanceof Error ? e.message : String(e));
+        if (job.trigger_type !== "once") {
+          try {
+            job.next_run_at = computeNextRunIso(job, now);
+          } catch {
+            job.enabled = false;
+          }
+        }
       }
     }
   }
@@ -1874,10 +1939,12 @@ export default {
   async scheduled(_controller: ScheduledController, env: WorkerEnv, _ctx: ExecutionContext) {
     const policy = await loadAdminPolicy(env);
     const activeTenants = await loadCronActiveTenants(env);
+    const reg = await loadTenantRegistry(env);
     const now = new Date();
     for (const tenantId of activeTenants) {
       try {
-        await processTenantCron(env, tenantId, policy, now);
+        const isTenantAdmin = Boolean(reg[tenantId]?.login && isAdminLogin(env, reg[tenantId].login));
+        await processTenantCron(env, tenantId, policy, isTenantAdmin, now);
       } catch {
         // Isolate tenant cron failures so one tenant never blocks others
       }

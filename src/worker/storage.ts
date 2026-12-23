@@ -77,7 +77,35 @@ export const DEFAULT_SETTINGS: GlobalSettings = {
   webhook_headers: {},
 };
 
-const MAX_AUTO_REVOKE_SEC = 59 * 60;
+export const MAX_AUDIT_LOGS = 150;
+export const MAX_STORED_TOKENS = 100;
+const MAX_CACHE_ENTRIES = 500;
+
+export function pruneMap<K, V>(map: Map<K, V>, maxEntries = MAX_CACHE_ENTRIES): void {
+  if (map.size <= maxEntries) return;
+  const excess = map.size - maxEntries;
+  let removed = 0;
+  for (const key of map.keys()) {
+    map.delete(key);
+    removed++;
+    if (removed >= excess) break;
+  }
+}
+
+export function trimTokensPreservingActive(tokens: IssuedTokenRecord[], limit = MAX_STORED_TOKENS): IssuedTokenRecord[] {
+  if (tokens.length <= limit) return tokens;
+  const nowMs = Date.now();
+  const active: IssuedTokenRecord[] = [];
+  const inactive: IssuedTokenRecord[] = [];
+  for (const tok of tokens) {
+    const expMs = new Date(tok.expires_at).getTime();
+    const expired = !Number.isFinite(expMs) || nowMs >= expMs;
+    if (!tok.revoked && !expired) active.push(tok);
+    else inactive.push(tok);
+  }
+  if (active.length >= limit) return active;
+  return [...active, ...inactive.slice(0, limit - active.length)];
+}
 
 export function tenantStateKey(tenantId: string): string {
   return `tenant:${tenantId}:state:v2`;
@@ -107,8 +135,7 @@ export function normalizeTemplate(raw: Partial<TokenTemplate> & Record<string, u
   if (raw.expiry_mode === "natural") {
     expiryMode = "natural";
   } else if (raw.expiry_mode === "auto_revoke") {
-    const sec = computeTtlSec(ttlValue, ttlUnit);
-    expiryMode = sec > MAX_AUTO_REVOKE_SEC ? "proxy_lease" : "auto_revoke";
+    expiryMode = "auto_revoke";
   } else if (raw.expiry_mode === "proxy_lease" || raw.expiry_mode === "auto_rotate") {
     expiryMode = "proxy_lease";
   }
@@ -377,6 +404,7 @@ export async function indexProxyToken(
   const ttlSec = Number.isFinite(expMs) ? Math.max(60, Math.ceil((expMs - Date.now()) / 1000) + 300) : 86400;
   await env.GH_TOKEN_KV.put(key, JSON.stringify(entry), { expirationTtl: ttlSec });
   proxyIndexCache.set(hash, { ts: Date.now(), entry });
+  pruneMap(proxyIndexCache);
 }
 
 export async function removeProxyTokenIndex(env: WorkerEnv, rawToken: string): Promise<void> {
@@ -395,6 +423,7 @@ export async function lookupProxyTokenIndex(env: WorkerEnv, rawToken: string): P
   const entry = (await env.GH_TOKEN_KV.get(`proxy:${hash}`, "json")) as ProxyIndexEntry | null;
   if (entry && entry.tenant_id && entry.token_id) {
     proxyIndexCache.set(hash, { ts: Date.now(), entry });
+    pruneMap(proxyIndexCache);
     return entry;
   }
   return null;
@@ -482,8 +511,8 @@ export async function saveTenantStore(
   store: StoreData,
   encKey: string
 ): Promise<void> {
-  store.logs = store.logs.slice(0, 150);
-  store.tokens = store.tokens.slice(0, 100);
+  store.logs = store.logs.slice(0, MAX_AUDIT_LOGS);
+  store.tokens = trimTokensPreservingActive(store.tokens, MAX_STORED_TOKENS);
   const cipher = await encryptTenantSecret(JSON.stringify(store), encKey, tenantId, "state");
   await env.GH_TOKEN_KV.put(tenantStateKey(tenantId), cipher);
   await syncCronActiveFlag(env, tenantId, store);
@@ -496,8 +525,8 @@ export async function loadLegacyStoreRaw(env: WorkerEnv): Promise<StoreData | nu
 }
 
 export async function saveLegacyStoreRaw(env: WorkerEnv, store: StoreData): Promise<void> {
-  store.logs = store.logs.slice(0, 150);
-  store.tokens = store.tokens.slice(0, 100);
+  store.logs = store.logs.slice(0, MAX_AUDIT_LOGS);
+  store.tokens = trimTokensPreservingActive(store.tokens, MAX_STORED_TOKENS);
   await env.GH_TOKEN_KV.put(LEGACY_STORE_KEY, JSON.stringify(store));
 }
 
@@ -517,7 +546,7 @@ export async function acquireGuardSlot(
     try {
       const res = await env.RATE_LIMITER.limit({ key });
       if (!res.success) {
-        return { ok: false, status: 429, retryAfter: 10, reason: "Rate limit exceeded (Cloudflare Rate Limiter)" };
+        return { ok: false, status: 429, retryAfter: 10, reason: "Rate limit exceeded via Cloudflare Rate Limiter" };
       }
     } catch {
       // Fall through to isolate limiter
@@ -529,10 +558,11 @@ export async function acquireGuardSlot(
   const win = rateWindowByKey.get(key);
   if (!win || now - win.windowStart >= 60_000) {
     rateWindowByKey.set(key, { windowStart: now, count: 1 });
+    pruneMap(rateWindowByKey);
   } else {
     if (win.count >= rpmLimit) {
       const retryAfter = Math.max(1, Math.ceil((60_000 - (now - win.windowStart)) / 1000));
-      return { ok: false, status: 429, retryAfter, reason: `Rate limit exceeded (${rpmLimit} req/min)` };
+      return { ok: false, status: 429, retryAfter, reason: `Rate limit exceeded: ${rpmLimit} req/min` };
     }
     win.count += 1;
   }
@@ -540,7 +570,7 @@ export async function acquireGuardSlot(
   // 3. Per-tenant in-flight concurrency guard (zero KV cost)
   const active = inFlightByKey.get(key) || 0;
   if (active >= maxConcurrency) {
-    return { ok: false, status: 429, retryAfter: 2, reason: `Concurrency limit exceeded (max ${maxConcurrency})` };
+    return { ok: false, status: 429, retryAfter: 2, reason: `Concurrency limit exceeded: max ${maxConcurrency}` };
   }
   inFlightByKey.set(key, active + 1);
 

@@ -66,11 +66,15 @@ export async function sha256Hex(input: string): Promise<string> {
 }
 
 export async function signGitHubAppJwt(clientId: string, pem: string, durationMin = 5): Promise<string> {
+  const trimmedId = clientId.trim();
+  if (!trimmedId) {
+    throw new Error("缺少 GitHub App Client ID 或 App ID");
+  }
   const trimmed = pem.trim();
   const isPkcs1 = trimmed.includes("BEGIN RSA PRIVATE KEY");
   const isPkcs8 = trimmed.includes("BEGIN PRIVATE KEY");
   if (!isPkcs1 && !isPkcs8) {
-    throw new Error("无效的 PEM 私钥格式（需要 RSA PRIVATE KEY 或 PRIVATE KEY）");
+    throw new Error("无效的 PEM 私钥格式，需要 RSA PRIVATE KEY 或 PRIVATE KEY");
   }
   const b64 = trimmed.replace(/-----BEGIN [^-]+-----/g, "").replace(/-----END [^-]+-----/g, "").replace(/\s+/g, "");
   const bin = atob(b64);
@@ -89,7 +93,7 @@ export async function signGitHubAppJwt(clientId: string, pem: string, durationMi
   const now = Math.floor(Date.now() / 1000);
   const dur = Math.max(1, Math.min(10, durationMin));
   const header = b64urlEncode(te.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
-  const payload = b64urlEncode(te.encode(JSON.stringify({ iat: now - 60, exp: now + dur * 60, iss: clientId.trim() })));
+  const payload = b64urlEncode(te.encode(JSON.stringify({ iat: now - 60, exp: now + dur * 60, iss: trimmedId })));
   const data = `${header}.${payload}`;
   const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, te.encode(data));
   return `${data}.${b64urlEncode(new Uint8Array(sig))}`;
@@ -190,12 +194,18 @@ export async function signSession(payload: Record<string, unknown>, secret: stri
 }
 
 export async function verifySession<T>(token: string, secret: string): Promise<T | null> {
-  const [body, sig] = token.split(".");
-  if (!body || !sig) return null;
-  const key = await crypto.subtle.importKey("raw", te.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  const ok = await crypto.subtle.verify("HMAC", key, b64urlDecode(sig) as BufferSource, te.encode(body));
-  if (!ok) return null;
-  const parsed = JSON.parse(td.decode(b64urlDecode(body)));
-  if (parsed.exp && parsed.exp > 0 && Date.now() > parsed.exp) return null;
-  return parsed as T;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const [body, sig] = parts;
+    const key = await crypto.subtle.importKey("raw", te.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify("HMAC", key, b64urlDecode(sig) as BufferSource, te.encode(body));
+    if (!ok) return null;
+    const parsed = JSON.parse(td.decode(b64urlDecode(body)));
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.exp === "number" && parsed.exp > 0 && Date.now() > parsed.exp) return null;
+    return parsed as T;
+  } catch {
+    return null;
+  }
 }
