@@ -124,13 +124,19 @@ def assert_network_policy(host: str, lan_only: bool, kind: str):
         raise ValueError(f"已启用仅本地/局域网策略，已拦截非局域网 {kind} 目标: {host}")
 
 
+ALLOWED_CLI_BIN = {"gh"}
+
+
 def run_cmd(args, stdin_text=None, timeout=25):
+    if not args or args[0] not in ALLOWED_CLI_BIN:
+        raise ValueError(f"不允许执行非白名单命令: {args[0] if args else ''}")
     proc = subprocess.run(
-        args,
+        [str(a) for a in args],
         input=stdin_text,
         capture_output=True,
         text=True,
         timeout=timeout,
+        shell=False,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
@@ -139,9 +145,10 @@ def run_cmd(args, stdin_text=None, timeout=25):
 
 
 def cli_list_installations(client_id: str, pem_path: str, hostname: str = "api.github.com"):
-    p = str(Path(pem_path).expanduser())
-    if not Path(p).is_file():
-        raise FileNotFoundError(f"私钥文件不存在: {p}")
+    raw_p = Path(pem_path).expanduser().resolve()
+    if raw_p.suffix.lower() not in {".pem", ".key"} or not raw_p.is_file():
+        raise FileNotFoundError(f"私钥文件不存在或扩展名无效: {raw_p.name}")
+    p = str(raw_p)
     args = ["gh", "token", "installations", "--app-id", str(client_id).strip(), "--key", p]
     if hostname and hostname != "api.github.com":
         args += ["--hostname", hostname]
@@ -167,6 +174,8 @@ def fetch_gh_repos():
 
 
 def filter_repos_by_regex(repos, include_regex="", exclude_regex="", visibility="all", exclude_archived=True, exclude_forks=False):
+    if len(include_regex) > 200 or len(exclude_regex) > 200:
+        raise ValueError("正则表达式长度不能超过 200 字符")
     inc_re = re.compile(include_regex) if include_regex else None
     exc_re = re.compile(exclude_regex) if exclude_regex else None
     matched = []
